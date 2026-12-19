@@ -1,6 +1,6 @@
 # blackops-mac-recomp
 
-Run the Mac version of **Call of Duty: Black Ops** (Aspyr, 2014, sold on Steam as "Call of Duty: Black Ops - OSX")
+Run the Mac version of **Call of Duty: Black Ops** (Aspyr, 2014, sold on Steam as "Call of Duty: Black Ops - OSX" or "Call of Duty: Black Ops - Mac Edition")
 natively on Apple Silicon Macs.
 
 The Mac release is a 32-bit Intel program, and macOS has not run 32-bit programs since 10.15. This project
