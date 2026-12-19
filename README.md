@@ -90,6 +90,17 @@ Steam. This repository adds what Black Ops needs on top of the framework. See
   RT32_STALL_MS=60
   ```
 
+## Credits
+
+- [Recomp-Framework](https://github.com/NightSightProductions/Recomp-Framework) by NightSightProductions and its
+  contributors (MIT): the static recompiler and the 32-bit Mac runtime this port is built on. `install.sh` downloads
+  it at commit `7e2b6e3`, and `patches/recomp-framework.patch` holds this port's changes to it.
+- [Capstone](https://www.capstone-engine.org) and [LIEF](https://lief.re): disassembly and Mach-O parsing in the
+  translator's tools.
+- [FFmpeg](https://ffmpeg.org): decodes the game's Bink videos (installed with Homebrew).
+- Developed together with [Claude Code](https://claude.com/claude-code) (Anthropic), credited as co-author in the
+  commits.
+
 ## Legal
 
 This is an unofficial fan project. It is not affiliated with or endorsed by Activision, Aspyr, Treyarch or Valve.
