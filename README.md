@@ -107,5 +107,5 @@ This is an unofficial fan project. It is not affiliated with or endorsed by Acti
 Call of Duty and Black Ops are trademarks of Activision Publishing, Inc. You need your own copy of the game from
 Steam; the project does not distribute any part of it.
 
-The code in this repository is under the [MIT License](LICENSE). It builds on Recomp-Framework (MIT). FFmpeg comes
+The code in this repository is under the [MIT License](LICENSE). It builds on Recomp-Framework, which has its own MIT license; `install.sh` downloads it together with that license file. FFmpeg comes
 from Homebrew on your Mac and is not part of this project.

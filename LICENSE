@@ -19,8 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-This license covers the files in this repository. patches/recomp-framework.patch
-changes Recomp-Framework (https://github.com/NightSightProductions/Recomp-Framework),
-which is itself under the MIT License; its copyright notice is in that project's
-LICENSE file, which install.sh downloads with the framework.
