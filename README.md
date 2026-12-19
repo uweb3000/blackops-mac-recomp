@@ -17,9 +17,7 @@ port on your Mac from the copy of the game you own on Steam.
 - Mouse and keyboard work, including binding Shift and Control in the controls menu. Steam's overlay works.
 - Fullscreen at the display's native resolution, including Retina displays. The game is marked as a game for macOS
   Game Mode.
-- Tested on an M1 Pro with macOS 27.3 and the German version of the game. The port checks only the game's program
-  file, which is the same for every language, so other languages are expected to work.
-
+- Tested on an M1 Pro with macOS 27.3.
 Known limitations:
 
 - **Single player only.** Multiplayer and Zombies are a separate Steam app and are not part of this port.
