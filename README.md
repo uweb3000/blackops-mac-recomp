@@ -19,7 +19,7 @@ port on your Mac from the copy of the game you own on Steam.
   Game Mode.
 - Tested on an M1 Pro with macOS 27.3.
 
-## Known limitations:
+## Known limitations
 
 - **Single player only.** Multiplayer and Zombies are a separate Steam app and are not part of this port.
 - **Short stutters** can happen when the game draws something for the first time in a session (for example when a
