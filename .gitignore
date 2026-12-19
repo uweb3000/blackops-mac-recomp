@@ -1,0 +1,19 @@
+# Only what this project publishes. Everything else in the folder (the game, the translated code, builds, logs,
+# backups, private notes) stays out: ignore all, then list what goes in.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/Makefile
+!/install.sh
+!/requirements.txt
+!/run.sh
+!/game/
+!/patches/
+!/tools/
+!/docs/
+/docs/*
+!/docs/INSTALL.md
+!/docs/TECHNICAL.md
+*.o
+.DS_Store

@@ -1,0 +1,13 @@
+# Guest functions replaced by native ones: "address name" (hex), implemented as H_<name> in game/*.c.
+# Aspyr's system requirements check (CPU speed via IOKit, QuickTime version, OS version): only shows warnings, and
+# on Apple Silicon reports a "PowerPC" below the minimum and a missing QuickTime. See game32.c.
+1f9ee SystemRequirementsCheck
+211bf AspyrEula
+# Diagnosis only (behaviour unchanged): log file/line of an engine out-of-memory error before quitting.
+3b321a OutOfMemory
+# Demonware's per-frame 20 ms sleep, skipped on the main thread (frame rate). See game32.c.
+e15c6 BdSleep
+# r_mode default: the screen's native size instead of the smallest mode. See game32.c.
+3a2534 DvarRegisterEnum
+# "Resume" in the campaign menu after a key on the title screen. See game32.c.
+3b1496 ProfileLoggedIn

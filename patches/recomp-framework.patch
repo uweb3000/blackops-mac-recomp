@@ -1,0 +1,2698 @@
+diff --git a/mac32/mac32.mk b/mac32/mac32.mk
+index 6791a19..e1edb52 100644
+--- a/mac32/mac32.mk
++++ b/mac32/mac32.mk
+@@ -38,7 +38,7 @@ $(BUILD)/gl_gen.c: $(M32)/tools/glgen.py
+ 
+ GEN_SRC = $(wildcard $(GEN_DIR)/code_*.c) $(GEN_DIR)/tables.c
+ GEN_OBJ = $(patsubst %.c,$(BUILD)/%.o,$(GEN_SRC))
+-M32_RT  = rt.c shims.c sys.c cxx.c cxxstr.c libc2.c cf.c steam.c fmod.c vorbis.c gl.c objc.c eh.c bink.c
++M32_RT  = rt.c shims.c sys.c cxx.c cxxstr.c libc2.c cf.c steam.c fmod.c vorbis.c gl.c glq.c stall.c objc.c eh.c bink.c
+ # Bink movies: with FFMPEG=1 they decode through FFmpeg (pkg-config libavcodec libavformat libavutil); otherwise they
+ # play as black frames. Opt-in: the app then links FFmpeg's dylibs, which `make bundle` does not copy, so a project that
+ # ships with FFMPEG=1 has to bundle them (and check FFmpeg's license for the build it uses).
+diff --git a/mac32/runtime/bink.c b/mac32/runtime/bink.c
+index c94642d..a5bd6e8 100644
+--- a/mac32/runtime/bink.c
++++ b/mac32/runtime/bink.c
+@@ -15,6 +15,7 @@
+ #include "rt.h"
+ #include "tables.h"
+ #include <stdio.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -44,7 +45,7 @@ typedef struct {
+     AVFormatContext *fmt; AVIOContext *io; AVCodecContext *dec; int vstream;
+     AVPacket *pkt; AVFrame *frm; int dec_ok;
+     // audio: one track decoded by FFmpeg and played through an AudioQueue
+-    AVCodecContext *adec; AVFrame *afrm; int astream, ach, arate, astarted, amu_ok, volset;
++    AVCodecContext *adec; AVFrame *afrm; int astream, ach, arate, astarted, amu_ok, volset, atrack;
+     AudioQueueRef aq; float *ring; size_t rcap, rhead, rcount; pthread_mutex_t amu; float vol;
+ #endif
+ } Movie;
+@@ -103,6 +104,21 @@ static void audio_push(Movie *m) {
+     }
+     size_t have = m->rcount;
+     pthread_mutex_unlock(&m->amu);
++    if (verbose()) {   // once per movie, after about a second of sound: is anything audible arriving?
++        static __thread Movie *lm; static __thread double peak; static __thread long tot;
++        if (lm != m) { lm = m; peak = 0; tot = 0; }
++        if (tot >= 0) {
++            for (int i = 0; i < n * ch && i < 8192; i++) { float sm = 0;
++                if (f->format == AV_SAMPLE_FMT_FLTP) sm = ((const float *)f->extended_data[i % ch])[i / ch];
++                else if (f->format == AV_SAMPLE_FMT_FLT) sm = ((const float *)f->data[0])[i];
++                else if (f->format == AV_SAMPLE_FMT_S16) sm = ((const int16_t *)f->data[0])[i] / 32768.0f;
++                else if (f->format == AV_SAMPLE_FMT_S16P) sm = ((const int16_t *)f->extended_data[i % ch])[i / ch] / 32768.0f;
++                if (fabs(sm) > peak) peak = fabs(sm); }
++            tot += n;
++            if (tot >= m->arate) { fprintf(stderr, "[bink] audio check: sample format %d, peak %.3f over 1 s, volume %.2f, queue %s, %zu samples buffered\n",
++                                           f->format, peak, m->vol, m->astarted ? "started" : "not started", have); tot = -1; }
++        }
++    }
+     if (!m->astarted && m->aq && have >= (size_t)(m->arate * ch / 10)) {   // 100 ms buffered: start
+         m->astarted = 1;
+         for (int i = 0; i < 3; i++) { AudioQueueBufferRef b; if (AudioQueueAllocateBuffer(m->aq, (UInt32)((m->arate / 20) * ch * sizeof(float)), &b) == noErr) aq_cb(m, m->aq, b); }
+@@ -146,6 +162,7 @@ static void audio_open(Movie *m) {
+     d.mSampleRate = m->arate; d.mFormatID = kAudioFormatLinearPCM; d.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+     d.mChannelsPerFrame = (UInt32)m->ach; d.mBitsPerChannel = 32; d.mBytesPerFrame = d.mBytesPerPacket = (UInt32)(4 * m->ach); d.mFramesPerPacket = 1;
+     if (AudioQueueNewOutput(&d, aq_cb, m, NULL, NULL, 0, &m->aq) != noErr) { m->aq = NULL; fprintf(stderr, "[bink] audio: AudioQueueNewOutput failed\n"); audio_close(m); return; }
++    m->atrack = st->id;   // BinkSetVolume is per track id: only the played track's call counts
+     fprintf(stderr, "[bink] audio: %d track(s), playing stream %d (track id %d): %d ch, %d Hz, volume %.2f\n", na, m->astream, st->id, m->ach, m->arate, m->vol);
+ }
+ static void dec_close(Movie *m) {
+@@ -341,11 +358,20 @@ void I__BinkRegisterFrameBuffers(CPU *c) {
+ // (bink, flags): number of dirty rectangles; the whole frame counts as one
+ void I__BinkGetRects(CPU *c) { RET(find(ARG(0)) ? 1 : 0); }
+ void I__BinkGetKeyFrame(CPU *c) { RET(1); }
+-void I__BinkGetRealtime(CPU *c) { if (ARG(1)) memset(G2H(ARG(1)), 0, 32); }
++// BINKREALTIME is 14 words; Black Ops waits until ReadBufferUsed (+0x30) reaches 10% of ReadBufferSize (+0x2C),
++// so report a full read buffer (the whole file is in memory) along with frame number and rate.
++void I__BinkGetRealtime(CPU *c) {
++    uint32_t r = ARG(1); if (!r) return;
++    memset(G2H(r), 0, 56);
++    Movie *m = find(ARG(0));
++    if (m) { wr32(r + 0x00, rd32(m->h + 0xC)); wr32(r + 0x04, m->fr); wr32(r + 0x08, m->frd); wr32(r + 0x0C, 1); }
++    wr32(r + 0x2C, 1 << 20); wr32(r + 0x30, 1 << 20);
++}
+ void I__BinkSetMemory(CPU *c) { RET(0); }
+ void I__BinkSetVolume(CPU *c) {   // (bink, track id, volume): 32768 = full
+ #ifdef HAVE_FFMPEG
+     Movie *m = find(ARG(0));
++    if (m && m->astream >= 0 && (int)ARG(1) != m->atrack) m = NULL;   // volume of a track that is not playing (was: last call won, often 0)
+     if (m) { float v = (float)(int32_t)ARG(2) / 32768.0f; if (v < 0) v = 0; if (v > 2) v = 2; m->vol = v; m->volset = 1;
+              if (verbose()) fprintf(stderr, "[bink] BinkSetVolume(track %u) -> %.2f\n", ARG(1), v); }
+ #endif
+diff --git a/mac32/runtime/cf.c b/mac32/runtime/cf.c
+index d832bd6..e90388b 100644
+--- a/mac32/runtime/cf.c
++++ b/mac32/runtime/cf.c
+@@ -1,6 +1,8 @@
+ // CoreFoundation bridge (guest handles <-> host CF objects), CoreGraphics display queries on the current API,
+ // and a Bink stub.
++#include <math.h>
+ #include "rt.h"
++#include "glq.h"
+ #include "tables.h"
+ #include "game32.h"
+ #include <stdio.h>
+@@ -246,6 +248,41 @@ static CFArrayRef modes_copy_all(CGDirectDisplayID d) {
+                       opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); }
+     CFArrayRef a = CGDisplayCopyAllDisplayModes(d, opt);
+     if (opt) CFRelease(opt);
++    // Drop the modes larger than the panel's native one (e.g. 3600x2250 on a 3024x1964 MacBook Pro): macOS renders
++    // those and scales them down, which only costs speed. The native mode carries kDisplayModeNativeFlag.
++    if (a) {
++        size_t nw = 0, nh = 0;
++        for (CFIndex i = 0; i < CFArrayGetCount(a); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i);
++            if (CGDisplayModeGetIOFlags(m) & 0x02000000u) { size_t w = CGDisplayModeGetPixelWidth(m), h = CGDisplayModeGetPixelHeight(m); if (w * h > nw * nh) { nw = w; nh = h; } } }
++        if (nw && nh) {
++            CFMutableArrayRef f = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks); long dropped = 0;
++            for (CFIndex i = 0; i < CFArrayGetCount(a); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i);
++                if (CGDisplayModeGetPixelWidth(m) > nw || CGDisplayModeGetPixelHeight(m) > nh) dropped++; else CFArrayAppendValue(f, m); }
++            static int said; if (dropped && !said++) fprintf(stderr, "[cf] display modes: %ld above the native %zux%zu left out\n", dropped, nw, nh);
++            CFRelease(a); a = f;
++            // Screens with a camera notch (MacBook Pro 14"/16") list every size twice: the full panel (3024x1964) and the
++            // area below the notch (3024x1890, 16:10). A fullscreen window only gets the area below the notch, so the
++            // taller twins just get letterboxed at an odd aspect ratio. When the native size has such a shorter twin,
++            // each size that has a shorter twin of the same width (within 6%) is left out.
++            int notch = 0;
++            for (CFIndex i = 0; i < CFArrayGetCount(a); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i);
++                size_t w = CGDisplayModeGetPixelWidth(m), h = CGDisplayModeGetPixelHeight(m); if (w == nw && h < nh && h * 100 >= nh * 94) notch = 1; }
++            if (notch) {
++                CFMutableArrayRef g = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks); long tall = 0;
++                for (CFIndex i = 0; i < CFArrayGetCount(a); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i);
++                    size_t w = CGDisplayModeGetPixelWidth(m), h = CGDisplayModeGetPixelHeight(m); int twin = 0;
++                    for (CFIndex j = 0; j < CFArrayGetCount(a) && !twin; j++) { CGDisplayModeRef o = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, j);
++                        size_t ow = CGDisplayModeGetPixelWidth(o), oh = CGDisplayModeGetPixelHeight(o); if (ow == w && oh < h && oh * 100 >= h * 94) twin = 1; }
++                    if (twin) tall++; else CFArrayAppendValue(g, m); }
++                static int said2; if (!said2++) fprintf(stderr, "[cf] display modes: notched screen, %ld modes that include the notch area left out (e.g. %zux%zu)\n", tall, nw, nh);
++                CFRelease(a); a = g;
++            }
++            { static int listed; if (!listed++) { char t[800]; size_t o = 0; t[0] = 0;
++                for (CFIndex i = 0; i < CFArrayGetCount(a) && o < sizeof t - 16; i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i); char e[24];
++                    snprintf(e, sizeof e, " %zux%zu", CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m)); if (!strstr(t, e)) o += (size_t)snprintf(t + o, sizeof t - o, "%s", e); }
++                fprintf(stderr, "[cf] display modes offered:%s\n", t); } }
++        }
++    }
+     { static int n; if (n++ < 2) { long mw = 0, mh = 0, big = 0; char list[600]; size_t o = 0; list[0] = 0;
+         for (CFIndex i = 0; a && i < CFArrayGetCount(a); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(a, i);
+             long w = (long)CGDisplayModeGetPixelWidth(m), h = (long)CGDisplayModeGetPixelHeight(m); if (w * h > mw * mh) { mw = w; mh = h; } if (w >= 3840) big++;
+@@ -269,7 +306,85 @@ static CFDictionaryRef mode_dict(CGDisplayModeRef m) {
+     CFRelease(nw); CFRelease(nh); CFRelease(nb); CFRelease(nr); CFRelease(ni); CFRelease(nm);
+     return d;
+ }
++// The resolution list handed to the game (in pixel mode). Built from the display instead of macOS's raw list, which
++// on a Retina screen is a long run of odd scaled sizes (2294x1432, 2704x1690 ...) and, on a notched MacBook, every
++// size twice. Offered: the native size of the panel (3024x1964; 2560x1440 on a 27" monitor), on a notched screen the
++// area below the notch (3024x1890), half the native size on a HiDPI panel (1512x982, macOS's "looks like" size), and
++// the common sizes of the screen's aspect ratio (16:10, 16:9 ...) that fit, from 1280 wide up. Each size comes with
++// the refresh rates macOS lists for the native size.
++typedef struct { long w, h; } MSize;
++static void add_size(MSize *v, int *n, long w, long h) {
++    if (w < 800 || h < 600 || *n >= 32) return;
++    for (int i = 0; i < *n; i++) if (v[i].w == w && v[i].h == h) return;
++    v[(*n)++] = (MSize){ w, h };
++}
++static CFDictionaryRef synth_mode(long w, long h, double hz, long io, long mode) {
++    CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    long bpp = 32;
++    CFNumberRef nw = CFNumberCreate(NULL, kCFNumberLongType, &w), nh = CFNumberCreate(NULL, kCFNumberLongType, &h);
++    CFNumberRef nb = CFNumberCreate(NULL, kCFNumberLongType, &bpp), nr = CFNumberCreate(NULL, kCFNumberDoubleType, &hz);
++    CFNumberRef ni = CFNumberCreate(NULL, kCFNumberLongType, &io), nm = CFNumberCreate(NULL, kCFNumberLongType, &mode);
++    CFDictionarySetValue(d, CFSTR("Width"), nw); CFDictionarySetValue(d, CFSTR("Height"), nh);
++    CFDictionarySetValue(d, CFSTR("BitsPerPixel"), nb); CFDictionarySetValue(d, CFSTR("RefreshRate"), nr);
++    CFDictionarySetValue(d, CFSTR("IOFlags"), ni); CFDictionarySetValue(d, CFSTR("Mode"), nm);
++    CFDictionarySetValue(d, CFSTR("UsableForDesktopGUI"), kCFBooleanTrue);
++    CFDictionarySetValue(d, CFSTR("kCGDisplayModeIsSafeForHardware"), kCFBooleanTrue);
++    CFRelease(nw); CFRelease(nh); CFRelease(nb); CFRelease(nr); CFRelease(ni); CFRelease(nm);
++    return d;
++}
++static CFMutableArrayRef curated_modes(CGDirectDisplayID d) {
++    const void *k[1] = { kCGDisplayShowDuplicateLowResolutionModes }, *v[1] = { kCFBooleanTrue };
++    CFDictionaryRef opt = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFArrayRef all = CGDisplayCopyAllDisplayModes(d, opt); CFRelease(opt);
++    if (!all || !CFArrayGetCount(all)) { if (all) CFRelease(all); return NULL; }
++    long nw = 0, nh = 0, bw = 0, bh = 0;   // native (kDisplayModeNativeFlag), else the biggest
++    for (CFIndex i = 0; i < CFArrayGetCount(all); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(all, i);
++        long w = (long)CGDisplayModeGetPixelWidth(m), h = (long)CGDisplayModeGetPixelHeight(m);
++        if ((CGDisplayModeGetIOFlags(m) & 0x02000000u) && w * h > nw * nh) { nw = w; nh = h; }
++        if (w * h > bw * bh) { bw = w; bh = h; } }
++    if (!nw) { nw = bw; nh = bh; }
++    long fw = nw, fh = nh;   // the size a fullscreen picture fills without the notch strip
++    double hz[8]; int nhz = 0;
++    for (CFIndex i = 0; i < CFArrayGetCount(all); i++) { CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(all, i);
++        long w = (long)CGDisplayModeGetPixelWidth(m), h = (long)CGDisplayModeGetPixelHeight(m);
++        if (w == nw && h < nh && h * 100 >= nh * 94 && h < fh) { fw = w; fh = h; }
++        if (w == nw && h == nh) { double r = CGDisplayModeGetRefreshRate(m); if (r <= 0) r = 60; int dup = 0;
++            for (int j = 0; j < nhz; j++) if (fabs(hz[j] - r) < 0.5) dup = 1;
++            if (!dup && nhz < 8) hz[nhz++] = r; } }
++    CFRelease(all);
++    {   // 47/48/50 Hz are video-matching rates the game does not show anyway; keep 60 Hz and up when there are any
++        int fast = 0; for (int j = 0; j < nhz; j++) if (hz[j] >= 59) fast++;
++        if (fast) { int m = 0; for (int j = 0; j < nhz; j++) if (hz[j] >= 59) hz[m++] = hz[j]; nhz = m; } }
++    if (!nhz) hz[nhz++] = 60;
++    static const long r1610[][2] = { {1280,800},{1440,900},{1680,1050},{1920,1200},{2560,1600},{2880,1800},{3840,2400} };
++    static const long r169[][2]  = { {1280,720},{1600,900},{1920,1080},{2560,1440},{3200,1800},{3840,2160},{5120,2880} };
++    static const long r43[][2]   = { {1024,768},{1280,960},{1600,1200},{2048,1536} };
++    static const long r54[][2]   = { {1280,1024} };
++    static const long r219[][2]  = { {2560,1080},{3440,1440},{5120,2160} };
++    MSize sz[32]; int n = 0;
++    double a = (double)fw / (double)fh;
++    #define ADD_STD(tab) for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++) if (tab[i][0] <= fw && tab[i][1] <= fh) add_size(sz, &n, tab[i][0], tab[i][1]);
++    if (fabs(a - 1.6) < 0.03) { ADD_STD(r1610) } else if (fabs(a - 16.0 / 9) < 0.03) { ADD_STD(r169) }
++    else if (fabs(a - 4.0 / 3) < 0.03) { ADD_STD(r43) } else if (fabs(a - 1.25) < 0.03) { ADD_STD(r54) } else if (a > 2.2) { ADD_STD(r219) }
++    #undef ADD_STD
++    if (nw >= 2560) add_size(sz, &n, nw / 2, nh / 2);   // HiDPI panel: the "looks like" size (1512x982)
++    add_size(sz, &n, fw, fh);
++    add_size(sz, &n, nw, nh);
++    CFMutableArrayRef out = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
++    long id = 0x7000;
++    for (int i = 0; i < n; i++) for (int j = 0; j < nhz; j++) {
++        CFDictionaryRef md = synth_mode(sz[i].w, sz[i].h, hz[j], (sz[i].w == nw && sz[i].h == nh) ? 0x02000000L | 0x7L : 0x7L, id++);
++        CFArrayAppendValue(out, md); CFRelease(md); }
++    { static int said; if (!said++) { char t[600]; size_t o = 0; t[0] = 0;
++        for (int i = 0; i < n && o < sizeof t - 24; i++) o += (size_t)snprintf(t + o, sizeof t - o, " %ldx%ld", sz[i].w, sz[i].h);
++        fprintf(stderr, "[cf] resolutions offered (native %ldx%ld%s, %d refresh rates):%s\n", nw, nh, fh != nh ? ", notch" : "", nhz, t); } }
++    return out;
++}
+ void I__CGDisplayAvailableModes(CPU *c) {
++    if (modes_px()) {
++        CFMutableArrayRef out = curated_modes(HDID(ARG(0)));
++        if (out) { RET(handle_for(out)); return; }
++    }
+     CFArrayRef modes = modes_copy_all(HDID(ARG(0)));   // legacy list: this is the one the game's resolution menu reads
+     CFMutableArrayRef out = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+     for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+@@ -430,7 +545,8 @@ void I__CGAssociateMouseAndMouseCursorPosition(CPU *c) {   // false while the ga
+     if (on != last) { fprintf(stderr, "[mouse] cursor %s\n", on ? "follows the mouse" : "detached (mouse look)"); last = on; }
+     RET(CGAssociateMouseAndMouseCursorPosition(on));
+ }
+-void I__CGWarpMouseCursorPosition(CPU *c) { CGPoint p = { ARGF(0), ARGF(1) }; RET(CGWarpMouseCursorPosition(p)); }
++void I__CGWarpMouseCursorPosition(CPU *c) { CGPoint p = { ARGF(0), ARGF(1) };
++    RET(CGWarpMouseCursorPosition(p)); }
+ void I__CGSetLocalEventsSuppressionInterval(CPU *c) { RET(0); }
+ void I__CGGetDisplayTransferByTable(CPU *c) { RET(1001); }     // kCGErrorFailure: no gamma tables
+ void I__CGSetDisplayTransferByTable(CPU *c) { RET(1001); }
+@@ -602,7 +718,7 @@ void I__InstallEventHandler(CPU *c) {   // (target, handler, numTypes, typeList,
+     if (ARG(5)) wr32(ARG(5), 0x7400u + (uint32_t)nchand); RET(0);
+ }
+ void I__RemoveEventHandler(CPU *c) { RET(0); }
+-void I__RemoveEventLoopTimer(CPU *c) { RET(0); }
++void I__RemoveEventLoopTimer(CPU *c) { void ctimer_remove_h(uint32_t); ctimer_remove_h(ARG(0)); RET(0); }
+ void I__CreateNewWindow(CPU *c) {   // (class, attributes, const Rect *bounds, WindowRef *out)
+     if (ARG(2)) memcpy(g_win_rect, G2H(ARG(2)), 8); win_rect_default();
+     if (ARG(3)) wr32(ARG(3), FAKE_WINDOW); RET(0);
+@@ -669,6 +785,37 @@ static void fsref_set(uint32_t addr, const char *path) {
+     pthread_mutex_unlock(&fslock);
+     memset(G2H(addr), 0, 80); wr32(addr, 0x46535246); wr32(addr + 4, (uint32_t)i);
+ }
++// FSSpec (packed: SInt16 vRefNum, SInt32 parID, Str63 name; 70 bytes). vRefNum FSSPEC_VREF marks ours; parID is the
++// path-table index of the parent directory and name the item's own name (Pascal string, up to 63 bytes).
++#define FSSPEC_VREF ((int16_t)-0x7353)
++static int fspath_index(const char *path) {
++    int i = 0;
++    pthread_mutex_lock(&fslock);
++    for (int k = 1; k < nfspaths; k++) if (!strcmp(fspaths[k], path)) { i = k; break; }
++    if (!i) { if (nfspaths >= NFSPATH) { fprintf(stderr, "[fs] FSRef table full\n"); abort(); } i = nfspaths; fspaths[i] = strdup(path); nfspaths = i + 1; }
++    pthread_mutex_unlock(&fslock);
++    return i;
++}
++static void fsspec_set(uint32_t addr, const char *path) {
++    char par[2048]; snprintf(par, sizeof par, "%s", path);
++    char *s = strrchr(par, '/'); const char *name = s ? s + 1 : path;
++    if (s) { if (s == par) s[1] = 0; else *s = 0; }
++    int16_t v = FSSPEC_VREF; int32_t pid = fspath_index(s ? par : ".");
++    size_t n = strlen(name); if (n > 63) n = 63;
++    memset(G2H(addr), 0, 70); memcpy(G2H(addr), &v, 2); memcpy(G2H(addr + 2), &pid, 4);
++    wr8(addr + 6, (uint8_t)n); memcpy(G2H(addr + 7), name, n);
++}
++static int fsspec_path(uint32_t addr, char *out, size_t cap) {
++    int16_t v; int32_t pid; memcpy(&v, G2H(addr), 2); memcpy(&pid, G2H(addr + 2), 4);
++    if (!addr || v != FSSPEC_VREF) return 0;
++    pthread_mutex_lock(&fslock);
++    const char *par = (pid > 0 && pid < nfspaths) ? fspaths[pid] : NULL;
++    pthread_mutex_unlock(&fslock);
++    if (!par) return 0;
++    uint8_t n = rd8(addr + 6); char name[64]; memcpy(name, G2H(addr + 7), n); name[n] = 0;
++    snprintf(out, cap, "%s%s%s", par, (n && par[strlen(par) - 1] != '/') ? "/" : "", name);
++    return 1;
++}
+ static const char *fsref_path(uint32_t addr) {
+     if (!addr || rd32(addr) != 0x46535246) return NULL;
+     uint32_t i = rd32(addr + 4);
+@@ -774,6 +921,8 @@ uint32_t rt_host_fn(gfn f);
+ void I__fopen(CPU *c); void I__open_UNIX2003(CPU *c); void I__unlink(CPU *c);
+ void I__stat_INODE64(CPU *c); void I__mkdir(CPU *c); void I__chdir(CPU *c);
+ void I__CFBundleLoadExecutable(CPU *c) { RET(1); }
++// a game project can provide functions looked up by name (weak default: none)
++__attribute__((weak)) gfn rt_game_symbol(const char *name) { (void)name; return NULL; }
+ void I__CFBundleGetFunctionPointerForName(CPU *c) {   // (bundle, CFStringRef name) -> void *
+     char nm[128]; nm[0] = 0;
+     CFStringGetCString((CFStringRef)cf(ARG(1)), nm, sizeof nm, kCFStringEncodingUTF8);
+@@ -785,6 +934,7 @@ void I__CFBundleGetFunctionPointerForName(CPU *c) {   // (bundle, CFStringRef na
+     static uint32_t addr[sizeof tab / sizeof tab[0]];
+     for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
+         if (!strcmp(n, tab[i].name)) { if (!addr[i]) addr[i] = rt_host_fn(tab[i].fn); RET(addr[i]); return; }
++    { gfn g = rt_game_symbol(n); if (g) { RET(rt_host_fn(g)); return; } }   // the game project's own (e.g. Win32 APIs)
+     fprintf(stderr, "[cf] CFBundleGetFunctionPointerForName: no mapping for \"%s\"\n", nm);
+     RET(0);
+ }
+@@ -947,9 +1097,26 @@ void I__FSGetCatalogInfo(CPU *c) {   // (ref, whichInfo, FSCatalogInfo *, HFSUni
+     if (sr != 0) { RET((uint32_t)-43); return; }
+     if (ARG(2)) fill_catinfo(p, &st, ARG(1), ARG(2));
+     if (ARG(3)) { const char *b = strrchr(p, '/'); put_unistr(ARG(3), b ? b + 1 : p); }
++    if (ARG(4)) fsspec_set(ARG(4), p);
+     if (ARG(5)) { char par[2048]; snprintf(par, sizeof par, "%s", p); char *s = strrchr(par, '/'); if (s && s != par) *s = 0; fsref_set(ARG(5), par); }
+     RET(0);
+ }
++// FSpMakeFSRef(const FSSpec *, FSRef *out)
++void I__FSpMakeFSRef(CPU *c) {
++    char p[2048]; struct stat st;
++    if (!fsspec_path(ARG(0), p, sizeof p) || stat(p, &st) != 0) { RET((uint32_t)-43); return; }
++    fsref_set(ARG(1), p); RET(0);
++}
++// FSCompareFSRefs(const FSRef *, const FSRef *): noErr if both name the same item
++void I__FSCompareFSRefs(CPU *c) {
++    const char *a = fsref_path(ARG(0)), *b = fsref_path(ARG(1));
++    RET(a && b && !strcmp(a, b) ? 0 : (uint32_t)-1302);   // diffVolErr-ish: "not the same"
++}
++// for game projects: FSRefs and FSSpecs made from / read as POSIX paths
++void rt_fsref_set(uint32_t addr, const char *path) { fsref_set(addr, path); }
++const char *rt_fsref_path(uint32_t addr) { return fsref_path(addr); }
++void rt_fsspec_set(uint32_t addr, const char *path) { fsspec_set(addr, path); }
++int rt_fsspec_path(uint32_t addr, char *out, size_t n) { return fsspec_path(addr, out, n); }
+ void I__FSSetCatalogInfo(CPU *c) { RET(0); }   // dates/permissions are not changed
+ #define NITER 256
+ static struct { DIR *d; char path[2048]; } iters[NITER];
+@@ -1208,6 +1375,7 @@ void I__CGLDestroyPixelFormat(CPU *c) { RET(0); }
+ void I__CGLCreateContext(CPU *c) { if (ARG(2)) wr32(ARG(2), 1); RET(0); }   // the host's context is already current
+ void *host_cgl_context(void);
+ void I__CGLSetCurrentContext(CPU *c) {   // guest handle 1 == the host's context; bind it on this thread (the render thread)
++    if (glq_bind(ARG(0) != 0)) { RET(0); return; }   // the GL thread owns the context (glq.c)
+     extern void host_note_gl_bind(void); if (ARG(0)) host_note_gl_bind();
+     CGLError e = CGLSetCurrentContext(ARG(0) ? (CGLContextObj)host_cgl_context() : NULL);
+     static int once; if (!once++) fprintf(stderr, "[gl] CGLSetCurrentContext(%u) on a guest thread -> %d\n", ARG(0), (int)e);
+@@ -1216,7 +1384,7 @@ void I__CGLSetCurrentContext(CPU *c) {   // guest handle 1 == the host's context
+ void I__CGLDestroyContext(CPU *c) { RET(0); }
+ void I__CGLEnable(CPU *c) { RET(0); }
+ void I__CGLDisable(CPU *c) { RET(0); }
+-void I__CGLIsEnabled(CPU *c) {   // (ctx, cap, GLint *enable)
++void I__CGLIsEnabled(CPU *c) { GLQ_SYNC(I__CGLIsEnabled);   // (ctx, cap, GLint *enable)
+     GLint v = 0; CGLError e = CGLIsEnabled(CGLGetCurrentContext(), (CGLContextEnable)ARG(1), &v);
+     if (ARG(2)) wr32(ARG(2), (uint32_t)v); RET((uint32_t)e);
+ }
+@@ -1305,6 +1473,12 @@ static uint32_t cf_vformat(uint32_t fmt_h, uint32_t va) {
+ }
+ void I__CFStringCreateWithFormat(CPU *c) { RET(cf_vformat(ARG(2), c->esp + 4 + 12)); }               // (alloc, options, format, ...)
+ void I__CFStringCreateWithFormatAndArguments(CPU *c) { RET(cf_vformat(ARG(2), ARG(3))); }          // (alloc, options, format, va_list)
++void I__CFStringAppendFormatAndArguments(CPU *c) {   // (CFMutableStringRef, options, format, va_list)
++    uint32_t h = cf_vformat(ARG(2), ARG(3));
++    if (h && ARG(0)) CFStringAppend((CFMutableStringRef)cf(ARG(0)), (CFStringRef)cf(h));
++}
++void I__CFStringCreateWithCString(CPU *c);
++void I__CFStringCreateWithCStringNoCopy(CPU *c) { I__CFStringCreateWithCString(c); }   // (alloc, cStr, encoding, deallocator): copied anyway
+ 
+ // ---------- streams + property lists (settings / save metadata files) ----------
+ void I__CFReadStreamCreateWithFile(CPU *c) { RET(handle_for(CFReadStreamCreateWithFile(NULL, (CFURLRef)cf(ARG(1))))); }
+@@ -1451,6 +1625,9 @@ void I__HIWindowCreate(CPU *c) {
+ #define FAKE_TIMER  0x7900u
+ static void win_size(float *w, float *h) { win_rect_default(); *w = (float)(g_win_rect[3] - g_win_rect[1]); *h = (float)(g_win_rect[2] - g_win_rect[0]); }
+ void I__FrontNonFloatingWindow(CPU *c) { RET(FAKE_WINDOW); }
++// The game's window is the front window. Black Ops' GetForegroundWindow is FrontWindow plus the window's 'HWND'
++// property; with 0 here the engine never saw its window in front and never captured the mouse (no mouse look).
++void I__FrontWindow(CPU *c) { RET(FAKE_WINDOW); }
+ void I__GetNextWindow(CPU *c) { RET(0); }
+ void I__CopyWindowTitleAsCFString(CPU *c) { if (ARG(1)) wr32(ARG(1), handle_for(CFStringCreateWithCString(NULL, rt32_game.name, kCFStringEncodingUTF8))); RET(0); }
+ void I__InvalWindowRect(CPU *c) { RET(0); }
+@@ -1501,6 +1678,15 @@ void rt_carbon_key(uint16_t keycode, uint8_t ch, uint32_t mods, int down) {   //
+     if (n != cev_head) { cev_q[cev_tail] = (CEv){ .cls = 'keyb', .kind = down ? 1u : 3u, .kcod = keycode, .kmod = mods, .kchr = ch }; cev_tail = n; }
+     pthread_mutex_unlock(&cev_lock);
+ }
++// Shift, Control, Option, Command and Caps Lock are not keys to Carbon: a change of them is one keyb/4 event
++// (kEventRawKeyModifiersChanged) carrying all modifiers now held in kmod. Games that bind those keys (crouch, sprint)
++// see them only this way.
++void rt_carbon_modifiers(uint32_t mods) {   // host thread
++    pthread_mutex_lock(&cev_lock);
++    uint32_t n = (cev_tail + 1) & 255;
++    if (n != cev_head) { cev_q[cev_tail] = (CEv){ .cls = 'keyb', .kind = 4u, .kmod = mods }; cev_tail = n; }
++    pthread_mutex_unlock(&cev_lock);
++}
+ // Mouse: kind 1 down, 2 up, 5 moved, 6 dragged, 10 wheel. (lx, ly) in engine/window coordinates, top-left origin.
+ void rt_carbon_mouse(uint32_t kind, float lx, float ly, float dx, float dy, int button, int clicks, int wheel, uint32_t mods) {   // host thread
+     pthread_mutex_lock(&cev_lock);
+@@ -1588,8 +1774,10 @@ void I__SendEventToEventTarget(CPU *c) {   // (event, target): our events go to
+     RET((uint32_t)-9874);   // eventNotHandledErr
+ }
+ void I__CallNextEventHandler(CPU *c) { RET((uint32_t)-9874); }
++static void ctimer_fire(CPU *c);
+ void I__ReceiveNextEvent(CPU *c) {   // (numTypes, list, double timeout (2 slots), pull, EventRef *out)
+     uint32_t ntypes = ARG(0), list = ARG(1), pull = ARG(4) & 255, out = ARG(5);
++    ctimer_fire(c);
+     pthread_mutex_lock(&cev_lock);
+     if (cev_head != cev_tail) {
+         CEv e = cev_q[cev_head]; int ok = ntypes == 0;
+@@ -1609,10 +1797,56 @@ void I__ReceiveNextEvent(CPU *c) {   // (numTypes, list, double timeout (2 slots
+     if (out) wr32(out, 0);
+     RET((uint32_t)-9875);   // eventLoopTimedOutErr
+ }
++// Carbon event loop timers. They fire like on Carbon: on the thread running the event loop, i.e. from inside
++// ReceiveNextEvent (the game's message pump calls it constantly). Black Ops' OpenAL voices use one to recycle
++// played stream buffers (sub_a8cfc); without it, streamed music stopped refilling after its first buffers.
++#define NCTIMER 256
++#define CTIMER_H 0x7E000000u
++typedef struct { uint32_t proc, user, gen; double next, interval; int used; } CTimer;
++// handle = CTIMER_H | gen << 9 | (slot + 1): a stale Remove of an older timer in the same slot does not hit a new one
++#define CTIMER_HANDLE(i) (CTIMER_H | ((ctimers[i].gen & 0x7FFFu) << 9) | (uint32_t)((i) + 1))
++static CTimer ctimers[NCTIMER];
++static pthread_mutex_t ctimer_mu = PTHREAD_MUTEX_INITIALIZER;
++static double ctimer_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
+ void I__InstallEventLoopTimer(CPU *c) {   // (loop, double delay, double interval, proc, userData, EventLoopTimerRef *out)
+-    static int once; if (!once++) fprintf(stderr, "[cf] InstallEventLoopTimer: proc 0x%x will NOT fire (timers not implemented)\n", ARG(5));
+-    if (ARG(7)) wr32(ARG(7), FAKE_TIMER);
+-    RET(0);
++    double delay = ARGD(1), interval = ARGD(3); uint32_t proc = ARG(5), user = ARG(6), out = ARG(7), h = 0;
++    pthread_mutex_lock(&ctimer_mu);
++    for (int i = 0; i < NCTIMER; i++) if (!ctimers[i].used) {
++        uint32_t gen = ctimers[i].gen + 1;
++        ctimers[i] = (CTimer){ .proc = proc, .user = user, .gen = gen, .next = ctimer_now() + (delay > 0 ? delay : 0), .interval = interval, .used = 1 };
++        h = CTIMER_HANDLE(i); break; }
++    pthread_mutex_unlock(&ctimer_mu);
++    static int logged; if (logged++ < 4 || !h) fprintf(stderr, "[cf] InstallEventLoopTimer: proc %s, delay %.3f s, interval %.3f s%s\n",
++        rt_func_name(proc), delay, interval, h ? "" : " (table full: will not fire)");
++    if (out) wr32(out, h);
++    RET(h ? 0 : (uint32_t)-50);
++}
++int rt_ctimer_active(void) {   // timers currently installed (diagnostics)
++    int n = 0; pthread_mutex_lock(&ctimer_mu); for (int i = 0; i < NCTIMER; i++) n += ctimers[i].used; pthread_mutex_unlock(&ctimer_mu); return n;
++}
++void ctimer_remove_h(uint32_t h) {
++    if ((h & 0xFF000000u) != CTIMER_H) return;
++    uint32_t i = (h & 0x1FFu) - 1; if (i >= NCTIMER) return;
++    pthread_mutex_lock(&ctimer_mu);
++    if (ctimers[i].used && CTIMER_HANDLE(i) == h) ctimers[i].used = 0;
++    else { static int k; if (k++ < 10) fprintf(stderr, "[cf] RemoveEventLoopTimer(0x%x): stale handle ignored\n", h); }
++    pthread_mutex_unlock(&ctimer_mu);
++}
++// Run the timers that are due (not re-entrantly: a timer proc may pump events itself).
++static void ctimer_fire(CPU *c) {
++    static _Thread_local int busy; if (busy) return; busy = 1;
++    double now = ctimer_now();
++    for (int i = 0; i < NCTIMER; i++) {
++        pthread_mutex_lock(&ctimer_mu);
++        CTimer *t = &ctimers[i];
++        if (!t->used || now < t->next) { pthread_mutex_unlock(&ctimer_mu); continue; }
++        uint32_t proc = t->proc, user = t->user, h = CTIMER_HANDLE(i);
++        if (t->interval > 0) { t->next += t->interval; if (t->next < now) t->next = now + t->interval; } else t->used = 0;
++        pthread_mutex_unlock(&ctimer_mu);
++        uint32_t a[2] = { h, user };
++        guest_call(c, proc, 2, a);
++    }
++    busy = 0;
+ }
+ void I__QuitApplicationEventLoop(CPU *c) { (void)c; }
+ void I__RunApplicationEventLoop(CPU *c) { fprintf(stderr, "[cf] RunApplicationEventLoop called: the host owns the event loop\n"); abort(); }
+diff --git a/mac32/runtime/game32.h b/mac32/runtime/game32.h
+index a54b4b0..ad8038a 100644
+--- a/mac32/runtime/game32.h
++++ b/mac32/runtime/game32.h
+@@ -27,6 +27,13 @@ typedef struct {
+     int gl_invariant_position; // add `invariant gl_Position;` to vertex shaders (GLSL 1.20+), for multi-pass
+                              // depth EQUAL tests
+     int metalfx;             // MetalFX spatial upscaling when the game blits a smaller frame to the window
++    int fullscreen_panel;    // the game's fullscreen = a borderless window over the whole screen, notch area included
++                             // (so the native 3024x1964 fills a notched MacBook 1:1), instead of a macOS fullscreen
++                             // Space (which always stays below the notch); RT32_FULLSCREEN=space switches back
++    int pace_free;           // start a game frame as soon as the last one is done (the game's own frame limit and the
++                             // display's sync set the rate) instead of on a 60 Hz timer; RT32_PACE=timer turns it off
++    int gl_thread;           // GL calls are made by a GL thread of its own (runtime/glq.c); RT32_GLTHREAD=0 turns it off
++    int hud_key;             // macOS key code that shows/hides the performance overlay (0 = only with RT32_HUD; 109 = F10)
+     int cf_release;          // CFRelease really releases (guest handle reference counts); 0: handles live for the
+                              // process, as before
+ } Rt32Game;
+diff --git a/mac32/runtime/gl.c b/mac32/runtime/gl.c
+index 859bccc..14f464d 100644
+--- a/mac32/runtime/gl.c
++++ b/mac32/runtime/gl.c
+@@ -5,6 +5,7 @@
+ // and the renderer's Objective-C bridge (Present / VRAM).
+ #define GL_SILENCE_DEPRECATION
+ #include "rt.h"
++#include "glq.h"
+ #include "tables.h"
+ #include "game32.h"
+ #include <stdio.h>
+@@ -19,6 +20,10 @@
+ 
+ static int gl_tracing = -1;
+ volatile uint32_t gl_calls_frame, gl_draws_frame;
++// glDrawElements / glDrawArrays / glDrawRangeElements(BaseVertex) / glDraw*Instanced (not glDrawBuffer(s), glDrawPixels)
++static int is_draw(const char *name) {
++    return name[2] == 'D' && name[3] == 'r' && name[4] == 'a' && name[5] == 'w' && (strstr(name + 6, "Elements") || strstr(name + 6, "Arrays"));
++}
+ // per-frame histogram of GL entry points (RT32_GL_HIST=<present#>: printed at that present)
+ static const char *gl_hist_name[512]; static uint32_t gl_hist_n[512]; static uint64_t gl_hist_t[512]; static int gl_hist_cur = -1;
+ #include <mach/mach_time.h>
+@@ -42,7 +47,7 @@ static void gl_check_step(const char *name) {
+         GLenum e = glGetError();
+         if (e) { budget--; fprintf(stderr, "[glerr] 0x%x after %s\n", e, gl_prev); }
+     }
+-    if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A') && budget > 0) {
++    if (is_draw(name) && budget > 0) {
+         GLenum st = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+         if (st != GL_FRAMEBUFFER_COMPLETE) {
+             GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb); budget--;
+@@ -125,7 +130,7 @@ static void gl_samples_step(const char *name) {
+         samp_pending = 0;
+     }
+     if (!gl_samples_active) return;
+-    if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A')) {
++    if (is_draw(name)) {
+         if (!samp_q) glGenQueries(1, &samp_q);
+         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &samp_fb); glGetIntegerv(GL_CURRENT_PROGRAM, &samp_prog);
+         samp_c0 = 0; glGetIntegerv(GL_VIEWPORT, samp_vp);
+@@ -191,7 +196,7 @@ static void gl_samples_step(const char *name) {
+ // CPU is currently inside one (read by the sampler in sys.c)
+ #include <mach/mach_time.h>
+ volatile CPU *gl_in_cpu; volatile uint64_t gl_ticks_total; static uint64_t gl_t0;
+-static int gl_call_timing = 1; // 0 with RT32_NO_CALL_TIMING=1 (set in gl_enter)
++static int gl_call_timing = 1; // RT32_PERF only (set in gl_enter)
+ // once the game renders on its own thread, AppKit still updates the context's drawable from the main
+ // thread (window activation, resize, screen change). Seen as a crash in gldUpdateDrawFramebuffer during glBlitFramebuffer
+ // at startup (2 of ~6 runs). Each GL call now holds the context's CGL lock, and the main-thread update takes the same
+@@ -208,9 +213,9 @@ void gl_enter(CPU *c) {
+         mach_timebase_info(&tb);
+         const char *e = getenv("RT32_SLOWCALL_MS"); // default 8 ms; 0 turns the log off
+         double ms = e ? atof(e) : 8.0;
+-        // RT32_NO_CALL_TIMING=1 skips the two clock reads around every GL call (about 0.2 ms per frame at ~23,000
+-        // calls). The frame probe then reports 0 ms inside GL calls, and [slowcall] / [hitch+] cannot name the call.
+-        gl_call_timing = !getenv("RT32_NO_CALL_TIMING");
++        // The two clock reads around every GL call (about 0.2 ms per frame at ~23,000 calls) feed only the RT32_PERF
++        // statistics (GL time in [frame], [slowcall], the call named by [hitch+]), so they run only with it.
++        gl_call_timing = rt_perf();
+         if (!gl_call_timing)
+             ms = 0;
+         gl_slow_limit = ms > 0 ? (uint64_t)(ms * 1e6 * tb.denom / tb.numer) : ~0ull - 1;
+@@ -242,7 +247,7 @@ static void gl_slow_report(uint64_t d) {
+     char age[48] = "link time unknown";
+     if (at)
+         snprintf(age, sizeof age, "linked %d frames ago", host_present_count + 1 - at);
+-    fprintf(stderr, "[slowcall] present #%d: %s %.1f ms, program %d %s\n", host_present_count, gl_cur_name,
++    fprintf(stderr, "[slowcall] %s present #%d: %s %.1f ms, program %d %s\n", rt_now(), host_present_count, gl_cur_name,
+             (double)d * tb.numer / tb.denom / 1e6, prog, age);
+ }
+ volatile uint64_t gl_slow_ticks;
+@@ -271,7 +276,7 @@ static GLint clamp_loc[65536]; static signed char clamp_set[65536];   // per pro
+ static void gl_clamp_r11_step(const char *name) {
+     if (name[2] == 'F' && name[3] == 'r' && name[4] == 'a' && name[5] == 'm' && name[11] != 'B') { clamp_gen++; return; } // glFramebufferTexture*/Renderbuffer
+     if (name[2] == 'B' && name[6] == 'F' && name[7] == 'r') { clamp_gen++; return; }                                       // glBindFramebuffer
+-    if (!(name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A'))) return;                                // only draws
++    if (!(is_draw(name))) return;                                // only draws
+     if (clamp_gen != clamp_gen_seen) {
+         clamp_gen_seen = clamp_gen; GLint fb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fb); clamp_fb = fb; clamp_flag = 0;
+         if (fb) { GLint t = 0; glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &t);
+@@ -288,14 +293,28 @@ static void gl_clamp_r11_step(const char *name) {
+     if (clamp_set[prog] != want + 1) { glUniform1f(clamp_loc[prog] - 1, (float)want); clamp_set[prog] = (signed char)(want + 1); }
+ }
+ volatile uint32_t gl_tex_comp, gl_tex_plain, gl_tex_gen, gl_tex_del;
++static const char gl_blit_name[] = "glBlitFramebuffer";
++static int gl_blit_pend; void gl_blit_flush(void);
++static struct { GLint rfb, dfb, x0, y0, x1, y1; } gl_bp;
+ void gl_trace(const char *name) {
+     gl_cur_name = name;
++    // Between the two blits Aspyr binds framebuffers and attaches the destination texture to B's framebuffer. Both are
++    // harmless (the held-back resolve binds its own framebuffers); an attachment change to one of its own two
++    // framebuffers, or any other call, runs it first.
++    if (__builtin_expect(gl_blit_pend, 0) && name != gl_blit_name && strncmp(name, "glBindFramebuffer", 17)) {
++        int keep = 0;
++        if (!strncmp(name, "glFramebuffer", 13)) { GLint d = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &d); keep = d != gl_bp.rfb && d != gl_bp.dfb; }
++        else if (!strncmp(name, "glCheckFramebufferStatus", 24) || !strncmp(name, "glGet", 5)) keep = 1;   // queries
++        else if (!strcmp(name, "glReadBuffer")) { GLint r = 0; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &r); keep = r != gl_bp.rfb; }
++        else if (!strcmp(name, "glDrawBuffer")) { GLint d = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &d); keep = d != gl_bp.dfb; }
++        if (!keep) gl_blit_flush();
++    }
+     if (__builtin_expect(clamp_r11, 1)) { if (clamp_r11 < 0) clamp_r11 = getenv("RT32_CLAMP_R11") != NULL; if (clamp_r11 > 0) gl_clamp_r11_step(name); }
+     if (__builtin_expect(gl_lean, 0)) {
+         if (gl_lean < 0) gl_lean = getenv("RT32_GL_LEAN") != NULL;
+         if (gl_lean > 0) {
+             gl_calls_frame++;
+-            if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A')) gl_draws_frame++;
++            if (is_draw(name)) gl_draws_frame++;
+             return;
+         }
+     }
+@@ -315,7 +334,7 @@ void gl_trace(const char *name) {
+     { unsigned i = (unsigned)(((uintptr_t)name >> 3) * 2654435761u) & 511;
+       while (gl_hist_name[i] && gl_hist_name[i] != name) i = (i + 1) & 511;
+       gl_hist_name[i] = name; gl_hist_n[i]++; gl_hist_cur = (int)i; }
+-    if (name[2] == 'D' && name[3] == 'r' && (name[6] == 'E' || name[6] == 'A')) gl_draws_frame++;   // glDraw*
++    if (is_draw(name)) gl_draws_frame++;   // glDraw*
+     if (gl_tracing < 0) gl_tracing = getenv("RT32_TRACE_GL") != NULL;
+     if (gl_tracing) {
+         GLenum e = glGetError();
+@@ -351,7 +370,7 @@ void *gl_ptr_element(uint32_t g) {
+ }
+ 
+ // glGetString: host strings live outside guest memory; copy each into a guest buffer once
+-void I__glGetString(CPU *c) {
++void I__glGetString(CPU *c) { GLQ_SYNC(I__glGetString);
+     static uint32_t cache[16]; static GLenum keys[16];
+     GLenum e = ARG(0);
+     for (int i = 0; i < 16; i++) if (keys[i] == e && cache[i]) { RET(cache[i]); return; }
+@@ -376,7 +395,7 @@ void I__glGetString(CPU *c) {
+ }
+ 
+ // glShaderSource(shader, count, const char **strings, const GLint *lengths): array of guest pointers
+-void I__glShaderSource(CPU *c) {
++void I__glShaderSource(CPU *c) { GLQ_SYNC(I__glShaderSource);
+     GLsizei n = (GLsizei)ARG(1);
+     const char **strs = calloc(n ? n : 1, sizeof *strs);
+     for (GLsizei i = 0; i < n; i++) strs[i] = (const char *)G2H(rd32(ARG(2) + 4 * i));
+@@ -548,7 +567,7 @@ void I__glShaderSource(CPU *c) {
+ // rewrites a whole buffer from offset 0 becomes glBufferData (fresh storage, "orphaning"), so the driver neither waits
+ // for the GPU nor copies the old contents. The engine updates a 2.5 KB uniform buffer ~2000x per frame this way.
+ static GLenum binding_query(GLenum target);
+-typedef struct { GLuint buf; GLint size; GLenum usage; } BufInfo;
++typedef struct { GLuint buf; GLint size; GLenum usage; uint8_t unsync, explicit_flush; } BufInfo;   // the two flags: GL_APPLE_flush_buffer_range mode
+ static BufInfo bufinfo[8192];
+ static BufInfo *bufinfo_get(GLuint buf, int create) {
+     unsigned h = (buf * 2654435761u) & 8191, i = h;
+@@ -557,13 +576,13 @@ static BufInfo *bufinfo_get(GLuint buf, int create) {
+         i = (i + 1) & 8191; if (i == h) return NULL; }
+ }
+ static void alias_forget(GLuint buf);
+-void I__glBufferData(CPU *c) { gl_trace("glBufferData"); gl_trace_args("glBufferData", c, 4); gl_enter(c);
++void I__glBufferData(CPU *c) { glq_alias_forget_all(); GLQ_SYNC(I__glBufferData); gl_trace("glBufferData"); gl_trace_args("glBufferData", c, 4); gl_enter(c);
+     GLenum target = ARG(0); GLint buf = 0; glGetIntegerv(binding_query(target), &buf);
+     if (buf) { BufInfo *b = bufinfo_get((GLuint)buf, 1); if (b) { b->size = (GLint)ARG(1); b->usage = ARG(3); } alias_forget((GLuint)buf); }
+     glBufferData(target, (GLsizeiptr)ARG(1), ARG(2) ? G2H(ARG(2)) : NULL, ARG(3));
+     gl_leave(); }
+ void I__glBufferDataARB(CPU *c) { I__glBufferData(c); }
+-void I__glBufferSubData(CPU *c) { gl_trace("glBufferSubData"); gl_trace_args("glBufferSubData", c, 4); gl_enter(c);
++void I__glBufferSubData(CPU *c) { glq_alias_forget_all(); GLQ_SYNC(I__glBufferSubData); gl_trace("glBufferSubData"); gl_trace_args("glBufferSubData", c, 4); gl_enter(c);
+     static int orphan = -1; if (orphan < 0) orphan = rt32_game.gl_fast_buffers && getenv("RT32_NO_UBO_ORPHAN") == NULL;
+     GLenum target = ARG(0); GLintptr off = (GLintptr)ARG(1); GLsizeiptr len = (GLsizeiptr)ARG(2); const void *data = ARG(3) ? G2H(ARG(3)) : NULL;
+     if (orphan > 0 && off == 0 && data) {
+@@ -598,17 +617,23 @@ static GLenum binding_query(GLenum target) {
+ // cursor), so the shadow lives across maps instead of being a fresh allocation each time.
+ typedef struct { GLuint buf; uint32_t shadow; GLint size; uint32_t raw; } Shadow;
+ #define DIRTY_MIN (256 * 1024)   // buffers at least this big get page-aligned shadows and dirty-page tracking
+-static Shadow shadows[4096];
++// Open-addressing table. Entries of deleted buffers become tombstones (SHADOW_TOMB) and are reused, so a game that
++// creates and deletes buffers all the time (Black Ops while loading a level) never fills it; it used to abort at 4096.
++#define NSHADOW 16384
++#define SHADOW_TOMB 0xFFFFFFFFu
++static Shadow shadows[NSHADOW];
+ static uint32_t buffer_shadow(GLenum target, GLuint buf, GLint size, int need_contents) {
+-    unsigned h = (buf * 2654435761u) & 4095, i = h;
++    unsigned h = (buf * 2654435761u) & (NSHADOW - 1), i = h; int tomb = -1;
+     for (;;) {
+         Shadow *s = &shadows[i];
+         if (s->buf == buf && s->shadow) {
+             if (s->size == size) return s->shadow;
+             gfree(s->raw ? s->raw : s->shadow); s->shadow = 0; s->raw = 0; break;   // buffer was re-specified with a new size
+         }
+-        if (!s->buf) break;
+-        i = (i + 1) & 4095; if (i == h) { fprintf(stderr, "[gl] shadow table full\n"); abort(); }
++        if (s->buf == SHADOW_TOMB) { if (tomb < 0) tomb = (int)i; }
++        else if (!s->buf) { if (tomb >= 0) i = (unsigned)tomb; break; }
++        i = (i + 1) & (NSHADOW - 1);
++        if (i == h) { if (tomb >= 0) { i = (unsigned)tomb; break; } fprintf(stderr, "[gl] shadow table full\n"); abort(); }
+     }
+     Shadow *s = &shadows[i];
+     s->buf = buf; s->size = size; s->raw = 0;
+@@ -620,6 +645,26 @@ static uint32_t buffer_shadow(GLenum target, GLuint buf, GLint size, int need_co
+     if (need_contents) glGetBufferSubData(target, 0, size, M + s->shadow);
+     return s->shadow;
+ }
++static void buffer_shadow_drop(GLuint buf) {
++    if (!buf) return;
++    unsigned h = (buf * 2654435761u) & (NSHADOW - 1), i = h;
++    do {
++        Shadow *s = &shadows[i];
++        if (s->buf == buf) {
++            if (s->shadow) gfree(s->raw ? s->raw : s->shadow);
++            s->buf = SHADOW_TOMB; s->shadow = 0; s->raw = 0; s->size = 0;
++            return;
++        }
++        if (!s->buf) return;
++        i = (i + 1) & (NSHADOW - 1);
++    } while (i != h);
++}
++void I__glDeleteBuffers(CPU *c) { glq_alias_forget_all(); GLQ_SYNC(I__glDeleteBuffers); gl_trace("glDeleteBuffers"); gl_trace_args("glDeleteBuffers", c, 2); gl_enter(c);
++    GLsizei n = (GLsizei)ARG(0); uint32_t p = ARG(1);
++    if (p) { for (GLsizei k = 0; k < n; k++) { GLuint id = rd32(p + 4 * (uint32_t)k); buffer_shadow_drop(id); BufInfo *b = bufinfo_get(id, 0); if (b) b->unsync = b->explicit_flush = 0; }
++        glDeleteBuffers(n, (const GLuint *)(M + p)); }
++    gl_leave(); }
++void I__glDeleteBuffersARB(CPU *c) { I__glDeleteBuffers(c); }
+ // Dirty-page tracking for whole-buffer maps (RT32_GL_MAPFIX=1): the engine maps a multi-MB ring buffer hundreds of
+ // times a frame and writes a few KB each time; uploading the whole shadow at every unmap cost ~2 GB/frame.
+ // At map the shadow is made read-only; the first write to each page faults, gl_dirty_fault() records the page and
+@@ -676,12 +721,66 @@ static void dirty_end(int i, GLenum target, GLint size, GLint rlo, GLint rhi) {
+         k = e;
+     }
+ }
+-void I__glMapBuffer(CPU *c) { gl_trace("glMapBuffer");
++// ---- GL_APPLE_flush_buffer_range buffers ----
++// The game (Aspyr's D3D9 layer) streams vertices into a few big ring buffers the way 2011 Mac drivers wanted:
++// glBufferParameteriAPPLE turns off serialisation (maps do not wait for the GPU) and automatic flushing (the game
++// reports each written range with glFlushMappedBufferRangeAPPLE), and APPLE fences keep it from overwriting data
++// the GPU still reads. Emulating that with a shadow copy turned every flush into glBufferSubData on a buffer in
++// use, which made the driver stall: about a third of the engine thread's time. Such buffers are now mapped for real
++// and the driver's memory is aliased into guest memory (alias_map), and flushes go straight to the driver.
++#ifndef GL_BUFFER_FLUSHING_MODE_APPLE
++#define GL_BUFFER_FLUSHING_MODE_APPLE 0x8A13
++#endif
++#ifndef GL_BUFFER_SERIALIZED_MODIFY_APPLE
++#define GL_BUFFER_SERIALIZED_MODIFY_APPLE 0x8A12
++#endif
++static int gl_alias = -1;
++// the mode lives in BufInfo (one entry per buffer object; cleared when the buffer is deleted)
++typedef BufInfo AppleBuf;
++static AppleBuf *apple_buf(GLuint buf, int make) { BufInfo *b = bufinfo_get(buf, make); return b && (make || b->explicit_flush || b->unsync) ? b : NULL; }
++void I__glBufferParameteriAPPLE(CPU *c) { GLQ_DEFER(I__glBufferParameteriAPPLE, 3, 0); gl_trace("glBufferParameteriAPPLE");
++    GLenum target = ARG(0), pname = ARG(1); GLint v = (GLint)ARG(2), buf = 0;
++    glBufferParameteriAPPLE(target, pname, v);
++    glGetIntegerv(binding_query(target), &buf);
++    AppleBuf *b = buf ? apple_buf((GLuint)buf, 1) : NULL;
++    if (b && pname == GL_BUFFER_SERIALIZED_MODIFY_APPLE) b->unsync = !v;
++    if (b && pname == GL_BUFFER_FLUSHING_MODE_APPLE) b->explicit_flush = !v;
++}
++// glFinishFenceAPPLE was missing (a do-nothing stand-in): the game waits on it before reusing ring-buffer space.
++// glBufferParameteriAPPLE is hand-written above instead of generated (glgen.py) because it records the mode.
++void I__glFinishFenceAPPLE(CPU *c) {
++    if (glq_role == GLQ_PRODUCER && glq_fence_finish(ARG(0))) return;   // GL thread: wait for the fence only (glq.c)
++    GLQ_SYNC(I__glFinishFenceAPPLE);
++    gl_ctx_lock(); glFinishFenceAPPLE((GLuint)ARG(0)); gl_ctx_unlock(); }
++void I__glSetFenceAPPLE(CPU *c) {
++    if (glq_role == GLQ_PRODUCER) { glq_fence_set(ARG(0)); return; }   // gl_trace may flush merged blits: GL thread only
++    gl_trace("glSetFenceAPPLE"); gl_ctx_lock(); glSetFenceAPPLE((GLuint)ARG(0)); gl_ctx_unlock(); }
++// for glq.c (GL thread)
++void glq_fence_set_host(uint32_t id) { gl_trace("glSetFenceAPPLE"); gl_ctx_lock(); glSetFenceAPPLE(id); gl_ctx_unlock(); }
++int glq_fence_test_host(uint32_t id) { gl_ctx_lock(); GLboolean r = glTestFenceAPPLE(id); gl_ctx_unlock(); return r; }
++void glq_fence_finish_host(uint32_t id) { gl_ctx_lock(); glFinishFenceAPPLE(id); gl_ctx_unlock(); }
++static uint32_t alias_map(GLenum target, GLuint buf, GLint size, GLint off, GLint len, GLbitfield acc);
++static uint64_t apple_alias_maps;
++void I__glMapBuffer(CPU *c) { if (glq_role == GLQ_PRODUCER) { uint32_t g = glq_map_try(I__glMapBuffer, c); if (g) { RET(g); return; } } GLQ_SYNC(I__glMapBuffer); gl_trace("glMapBuffer");
+     GLenum target = ARG(0), access = ARG(1);
+     GLint buf = 0, size = 0;
+     glGetIntegerv(binding_query(target), &buf);
+     glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+     if (!buf || size <= 0) { RET(0); return; }
++    if (gl_alias < 0) { const char *e = getenv("RT32_ALIAS"); gl_alias = e ? atoi(e) : (rt32_game.gl_fast_buffers && !getenv("RT32_NO_ALIAS")); if (gl_alias) fprintf(stderr, "[alias] mode %d%s\n", gl_alias, e ? "" : " (rt32_game.gl_fast_buffers; RT32_NO_ALIAS=1 turns it off)"); }
++    {   AppleBuf *ab = apple_buf((GLuint)buf, 0);
++        if (gl_alias && ab && ab->explicit_flush && access == GL_WRITE_ONLY && size >= DIRTY_MIN) {
++            uint32_t g = alias_map(target, (GLuint)buf, size, 0, size, 0);
++            if (g) for (int i = 0; i < 64; i++) if (!maps[i].shadow) {
++                Mapping *m = &maps[i];
++                m->target = target; m->buf = (GLuint)buf; m->size = size; m->access = access; m->off = 0; m->ranged = 0; m->flushed = 0; m->alias = 1; m->shadow = g;
++                gl_map_count++;
++                if (++apple_alias_maps <= 3) fprintf(stderr, "[alias] buf %d (%d bytes, %s, explicit flush): mapped directly\n", buf, size, ab->unsync ? "unsynchronised" : "synchronised");
++                glq_alias_note((uint32_t)buf, size, g);   // the render thread may hand this address out without waiting next time
++                RET(g); return;
++            }
++        }
++    }
+     for (int i = 0; i < 64; i++) if (!maps[i].shadow) {
+         Mapping *m = &maps[i];
+         m->target = target; m->buf = (GLuint)buf; m->size = size; m->access = access; m->off = 0; m->ranged = 0; m->flushed = 0; m->alias = 0;
+@@ -699,7 +798,7 @@ void I__glMapBuffer(CPU *c) { gl_trace("glMapBuffer");
+ extern volatile uint64_t rt_hitch_unmap_ticks;
+ static void alias_unmap(Mapping *m);
+ static void glUnmapBuffer_impl(CPU *c);
+-void I__glUnmapBuffer(CPU *c) { uint64_t t0 = mach_absolute_time(); glUnmapBuffer_impl(c); rt_hitch_unmap_ticks += mach_absolute_time() - t0; }
++void I__glUnmapBuffer(CPU *c) { GLQ_DEFER(I__glUnmapBuffer, 1, GL_TRUE); uint64_t t0 = mach_absolute_time(); glUnmapBuffer_impl(c); rt_hitch_unmap_ticks += mach_absolute_time() - t0; }
+ static void glUnmapBuffer_impl(CPU *c) { gl_trace("glUnmapBuffer");
+     GLenum target = ARG(0);
+     GLint buf = 0; glGetIntegerv(binding_query(target), &buf);
+@@ -719,14 +818,14 @@ static void glUnmapBuffer_impl(CPU *c) { gl_trace("glUnmapBuffer");
+ }
+ 
+ // CGL: the guest only ever sees "the current context" as handle 1
+-void I__CGLGetCurrentContext(CPU *c) { RET(CGLGetCurrentContext() ? 1 : 0); }
+-void I__CGLGetParameter(CPU *c) {
++void I__CGLGetCurrentContext(CPU *c) { if (glq_role == GLQ_PRODUCER) { RET(1); return; } RET(CGLGetCurrentContext() ? 1 : 0); }   // GL thread: bound there
++void I__CGLGetParameter(CPU *c) { GLQ_SYNC(I__CGLGetParameter);
+     GLint v[4] = {0};
+     CGLError e = CGLGetParameter(CGLGetCurrentContext(), (CGLContextParameter)ARG(1), v);
+     if (ARG(2)) wr32(ARG(2), (uint32_t)v[0]);
+     RET(e);
+ }
+-void I__CGLSetParameter(CPU *c) {
++void I__CGLSetParameter(CPU *c) { GLQ_SYNC(I__CGLSetParameter);
+     GLint v = ARG(2) ? (GLint)rd32(ARG(2)) : 0;
+     RET(CGLSetParameter(CGLGetCurrentContext(), (CGLContextParameter)ARG(1), &v));
+ }
+@@ -770,21 +869,101 @@ static int on_window_fb(void) { GLint fb = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDI
+ #define MAPX(v) ((GLint)(gl_win_off_x + (v) * gl_win_scale))
+ #define MAPY(v) ((GLint)(gl_win_off_y + (v) * gl_win_scale))
+ #define MAPS(v) ((GLsizei)((v) * gl_win_scale + 0.5f))
+-void I__glViewport(CPU *c) { gl_trace("glViewport");
++void I__glViewport(CPU *c) { GLQ_DEFER(I__glViewport, 4, 0); gl_trace("glViewport");
+     GLint x = (GLint)ARG(0), y = (GLint)ARG(1); GLsizei w = (GLsizei)ARG(2), h = (GLsizei)ARG(3);
+     if (on_window_fb()) { gl_note_window_rect(x, y, w, h); glViewport(MAPX(x), MAPY(y), MAPS(w), MAPS(h)); } else glViewport(x, y, w, h);
+ }
+ // blits to (or from) the window framebuffer use engine coordinates too. They were passed through
+ // unmapped, so in fullscreen on a display larger than the engine resolution the picture sat in a corner at 1:1.
+-void I__glBlitFramebuffer(CPU *c) { gl_trace("glBlitFramebuffer"); gl_trace_args("glBlitFramebuffer", c, 10); gl_enter(c);
++// Aspyr's D3D9 StretchRect from the multisampled scene into a texture is two full-screen blits: resolve into a plain
++// renderbuffer (A), then copy that 1:1 into the texture's framebuffer (B). Black Ops does it ~8 times per frame (effects
++// that sample the scene). Apple's GL-on-Metal commits a command buffer for every blit, and each one makes the GPU
++// store and later reload the multisampled colour and depth. A is held back (gl_blit_pend); if the very next GL call is
++// the matching B, the scene is resolved straight into B's destination and both the copy and one commit disappear.
++// Anything else flushes A unchanged first. The intermediate renderbuffer is then not updated: Aspyr only uses it as
++// the source of B. Picture checked against the unmerged blits, 2026-12-11.
++static void gl_blit_exec(GLint rfb, GLint dfb, GLint x0, GLint y0, GLint x1, GLint y1, GLint ex0, GLint ey0, GLint ex1, GLint ey1) {
++    GLint d = 0, r = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &d); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &r);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dfb);
++    glBlitFramebuffer(x0, y0, x1, y1, ex0, ey0, ex1, ey1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)r); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)d);
++}
++void gl_blit_flush(void) {   // execute the held-back resolve as the game issued it
++    if (!gl_blit_pend) return;
++    gl_blit_pend = 0; gl_ctx_lock();
++    gl_blit_exec(gl_bp.rfb, gl_bp.dfb, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1);
++    gl_ctx_unlock();
++}
++static int gl_fb_samples(GLint fb) {
++    GLint d = 0, n = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &d);
++    if (d != fb) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)fb);
++    glGetIntegerv(GL_SAMPLES, &n);
++    if (d != fb) glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)d);
++    return n;
++}
++uint32_t gl_blit_merged;   // per-run count, for the log
++void I__glBlitFramebuffer(CPU *c) { GLQ_DEFER(I__glBlitFramebuffer, 10, 0); gl_trace(gl_blit_name); gl_trace_args("glBlitFramebuffer", c, 10); gl_enter(c);
+     GLint sx0 = (GLint)ARG(0), sy0 = (GLint)ARG(1), sx1 = (GLint)ARG(2), sy1 = (GLint)ARG(3);
+     GLint dx0 = (GLint)ARG(4), dy0 = (GLint)ARG(5), dx1 = (GLint)ARG(6), dy1 = (GLint)ARG(7);
+     GLbitfield mask = ARG(8); GLenum filter = ARG(9);
+     GLint dfb = 0, rfb = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb); glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
++    if (rfb && dfb && mask == GL_COLOR_BUFFER_BIT && sx0 == dx0 && sy0 == dy0 && sx1 == dx1 && sy1 == dy1) {
++        if (gl_blit_pend) {   // B: the copy out of the held-back resolve's destination, same rectangle
++            gl_blit_pend = 0;
++            if (rfb == gl_bp.dfb && sx0 == gl_bp.x0 && sy0 == gl_bp.y0 && sx1 == gl_bp.x1 && sy1 == gl_bp.y1 && gl_fb_samples(dfb) == 0) {
++                gl_blit_exec(gl_bp.rfb, dfb, sx0, sy0, sx1, sy1, sx0, sy0, sx1, sy1);
++                if (gl_blit_merged++ == 0) fprintf(stderr, "[gl] multisample resolve + copy merged into one blit (fb %d -> fb %d)\n", gl_bp.rfb, dfb);
++                gl_leave(); return;
++            }
++            gl_blit_exec(gl_bp.rfb, gl_bp.dfb, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1);
++        }
++        else if (gl_fb_samples(rfb) > 0 && gl_fb_samples(dfb) == 0) {   // A: hold back
++            gl_bp.rfb = rfb; gl_bp.dfb = dfb; gl_bp.x0 = sx0; gl_bp.y0 = sy0; gl_bp.x1 = sx1; gl_bp.y1 = sy1;
++            gl_blit_pend = 1; gl_leave(); return;
++        }
++    } else if (gl_blit_pend) {   // already inside the GL lock: run the held-back resolve directly
++        gl_blit_pend = 0;
++        gl_blit_exec(gl_bp.rfb, gl_bp.dfb, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1, gl_bp.x0, gl_bp.y0, gl_bp.x1, gl_bp.y1);
++    }
+     if (dfb == 0) { gl_note_window_rect(dx0 < dx1 ? dx0 : dx1, dy0 < dy1 ? dy0 : dy1, dx1 > dx0 ? dx1 - dx0 : dx0 - dx1, dy1 > dy0 ? dy1 - dy0 : dy0 - dy1);
+                     dx0 = MAPX(dx0); dy0 = MAPY(dy0); dx1 = MAPX(dx1); dy1 = MAPY(dy1);
+                     if (gl_win_scale != 1.0f && mask == GL_COLOR_BUFFER_BIT) filter = GL_LINEAR; }   // smooth when scaling the final image
+     if (rfb == 0) { sx0 = MAPX(sx0); sy0 = MAPY(sy0); sx1 = MAPX(sx1); sy1 = MAPY(sy1); }
++    // A multisampled source may only be blitted 1:1 (a resolve): a scaled or flipped blit from it is
++    // GL_INVALID_OPERATION and copies nothing. When the final image goes to a window of another size (window
++    // smaller than the game's resolution, or MetalFX upscaling, which also flips), resolve it 1:1 into a plain
++    // framebuffer first and blit from that. Without this, 4x antialiasing at 3024x1890 in a scaled window was black.
++    if (dfb == 0 && rfb != 0 && (mask & GL_COLOR_BUFFER_BIT)) {
++        GLint samples = 0; glGetIntegerv(GL_SAMPLES, &samples);   // of the bound draw fb: ask the read fb instead
++        { GLint d = 0; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &d); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)rfb);
++          glGetIntegerv(GL_SAMPLES, &samples); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)d); }
++        int sw = sx1 > sx0 ? sx1 - sx0 : sx0 - sx1, sh = sy1 > sy0 ? sy1 - sy0 : sy0 - sy1;
++        int dw = dx1 > dx0 ? dx1 - dx0 : dx0 - dx1, dh = dy1 > dy0 ? dy1 - dy0 : dy0 - dy1;
++        if (samples > 0 && sw > 0 && sh > 0 && (sw != dw || sh != dh || gl_win_scale > 1.01f)) {
++            static GLuint rs_fb, rs_rb; static int rs_w, rs_h;
++            if (!rs_fb) { glGenFramebuffers(1, &rs_fb); glGenRenderbuffers(1, &rs_rb); }
++            if (rs_w != sw || rs_h != sh) {
++                glBindRenderbuffer(GL_RENDERBUFFER, rs_rb); glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, sw, sh);
++                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rs_fb); glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rs_rb);
++                rs_w = sw; rs_h = sh;
++                fprintf(stderr, "[gl] scaled blit from a %d-sample framebuffer: resolving %dx%d first\n", samples, sw, sh);
++            }
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, rs_fb);
++            int lx = sx0 < sx1 ? sx0 : sx1, ly = sy0 < sy1 ? sy0 : sy1;
++            glBlitFramebuffer(lx, ly, lx + sw, ly + sh, 0, 0, sw, sh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, rs_fb); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++            // same orientation as the original source rectangle, now in the resolved copy
++            int nx0 = sx0 <= sx1 ? 0 : sw, nx1 = sx0 <= sx1 ? sw : 0, ny0 = sy0 <= sy1 ? 0 : sh, ny1 = sy0 <= sy1 ? sh : 0;
++            sx0 = nx0; sx1 = nx1; sy0 = ny0; sy1 = ny1;
++            mask = GL_COLOR_BUFFER_BIT;
++            int ok = 1;
++            {   extern int host_mfx_blit(int, int, int, int, int, int, int, int);
++                if (gl_win_scale > 1.01f && host_mfx_blit(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) ok = 0; }
++            if (ok) { extern void host_mfx_release(void); host_mfx_release(); glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, GL_LINEAR); }
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)rfb);   // leave the engine's bindings as it set them
++            gl_leave(); return;
++        }
++    }
+     {   // the final image going to a larger window is upscaled with MetalFX (host.m) when possible.
+         // All four conditions together mean "this is the game presenting its finished frame, and it needs enlarging":
+         //   dfb == 0                 destination is the window
+@@ -796,11 +975,12 @@ void I__glBlitFramebuffer(CPU *c) { gl_trace("glBlitFramebuffer"); gl_trace_args
+         extern int host_mfx_blit(int, int, int, int, int, int, int, int);
+         if (dfb == 0 && rfb != 0 && mask == GL_COLOR_BUFFER_BIT && gl_win_scale > 1.01f &&
+             host_mfx_blit(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1)) { gl_leave(); return; }
++        if (dfb == 0 && rfb != 0 && (mask & GL_COLOR_BUFFER_BIT) && gl_win_scale <= 1.01f) { extern void host_mfx_release(void); host_mfx_release(); }
+     }
+     glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+     gl_leave(); }
+ void I__glBlitFramebufferEXT(CPU *c) { I__glBlitFramebuffer(c); }
+-void I__glScissor(CPU *c) { gl_trace("glScissor");
++void I__glScissor(CPU *c) { GLQ_DEFER(I__glScissor, 4, 0); gl_trace("glScissor");
+     GLint x = (GLint)ARG(0), y = (GLint)ARG(1); GLsizei w = (GLsizei)ARG(2), h = (GLsizei)ARG(3);
+     if (on_window_fb()) glScissor(MAPX(x), MAPY(y), MAPS(w), MAPS(h)); else glScissor(x, y, w, h);
+ }
+@@ -810,7 +990,7 @@ void I__glScissor(CPU *c) { gl_trace("glScissor");
+ // The engine treats "instructions > 0 but native instructions == 0" as "not supported in hardware",
+ // deletes the program and drops to a lower-quality effect (e.g. blocky shadows). Report native
+ // counters as the plain counters when the driver says the program is under native limits.
+-void I__glGetProgramivARB(CPU *c) {
++void I__glGetProgramivARB(CPU *c) { GLQ_SYNC(I__glGetProgramivARB);
+     GLenum target = ARG(0), pname = ARG(1); GLint v = 0;
+     glGetProgramivARB(target, pname, &v);
+     static const GLenum native_to_plain[][2] = {
+@@ -846,8 +1026,8 @@ void I__glUnmapBufferARB(CPU *c) { I__glUnmapBuffer(c); }
+ #include <mach/mach_vm.h>
+ typedef struct { GLuint buf; GLint size; uint32_t raw, region, rcap; uintptr_t host; size_t maplen; int bad; } Alias;
+ static Alias aliases[16];
+-static int gl_alias = -1;
+ static uint64_t alias_maps, alias_remaps, alias_checks;
++uint64_t gl_alias_remap_count(void) { return alias_remaps; }
+ static void alias_release(Alias *a) {   // give the guest region back its own anonymous pages before freeing it
+     if (!a->region) return;
+     mmap(M + a->region, a->rcap, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+@@ -868,7 +1048,8 @@ static void alias_forget(GLuint buf) {   // storage re-specified: the cached hos
+ }
+ static uint32_t alias_map(GLenum target, GLuint buf, GLint size, GLint off, GLint len, GLbitfield acc) {
+     Alias *a = alias_for(buf, size); if (!a || a->bad) return 0;
+-    void *p = glMapBufferRange(target, off, len, acc);
++    // acc == 0: legacy glMapBuffer of the whole buffer (APPLE_flush_buffer_range buffers, see I__glMapBuffer)
++    void *p = acc ? glMapBufferRange(target, off, len, acc) : glMapBuffer(target, GL_WRITE_ONLY);
+     if (!p) { a->bad = 1; fprintf(stderr, "[alias] buf %u: host glMapBufferRange returned NULL (err %#x); using shadow path\n", buf, glGetError()); return 0; }
+     size_t pg = (size_t)getpagesize(); uintptr_t hp = (uintptr_t)p, hb = hp & ~(uintptr_t)(pg - 1); size_t in = hp - hb;
+     size_t maplen = (in + (size_t)len + pg - 1) & ~(pg - 1);
+@@ -926,7 +1107,7 @@ static void map_chain_log(CPU *c, GLint len, GLbitfield acc) {
+ 
+ // ---------- core-profile (GL 3.2) calls that pass pointers or objects (BioShock Infinite) ----------
+ // glMapBufferRange(target, offset, length, access): guest shadow of the range, written back on unmap or explicit flush
+-void I__glMapBufferRange(CPU *c) { gl_trace("glMapBufferRange"); gl_trace_args("glMapBufferRange", c, 4);
++void I__glMapBufferRange(CPU *c) { GLQ_SYNC(I__glMapBufferRange); gl_trace("glMapBufferRange"); gl_trace_args("glMapBufferRange", c, 4);
+     GLenum target = ARG(0); GLint off = (GLint)ARG(1), len = (GLint)ARG(2); GLbitfield acc = ARG(3);
+     GLint buf = 0, size = 0; glGetIntegerv(binding_query(target), &buf);
+     glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+@@ -960,10 +1141,11 @@ void I__glMapBufferRange(CPU *c) { gl_trace("glMapBufferRange"); gl_trace_args("
+     }
+     fprintf(stderr, "[gl] too many mapped buffers\n"); abort();
+ }
+-void I__glFlushMappedBufferRange(CPU *c) { gl_trace("glFlushMappedBufferRange");   // (target, offset within the mapping, length)
++void I__glFlushMappedBufferRange(CPU *c) { GLQ_DEFER(I__glFlushMappedBufferRange, 3, 0); gl_trace("glFlushMappedBufferRange");   // (target, offset within the mapping, length)
+     GLenum target = ARG(0); GLint buf = 0; glGetIntegerv(binding_query(target), &buf);
+     for (int i = 0; i < 64; i++) if (maps[i].shadow && maps[i].buf == (GLuint)buf && maps[i].target == target) {
+         Mapping *m = &maps[i];
++        if (m->alias && !m->ranged) { glFlushMappedBufferRangeAPPLE(target, (GLintptr)ARG(1), (GLsizeiptr)ARG(2)); gl_flush_bytes += ARG(2); return; }
+         // ranged: offset is relative to the mapped range; APPLE style on a whole-buffer map: relative to the buffer (off = 0)
+         glBufferSubData(target, m->off + (GLint)ARG(1), (GLsizeiptr)ARG(2), M + m->shadow + m->off + ARG(1));
+         gl_flush_bytes += ARG(2);
+@@ -976,27 +1158,27 @@ void I__glFlushMappedBufferRangeAPPLE(CPU *c) { I__glFlushMappedBufferRange(c);
+ static GLsync syncs[4096]; static uint32_t nsync = 1;
+ static uint32_t sync_h(GLsync s) { for (uint32_t i = 1; i < 4096; i++) { uint32_t k = (nsync + i) % 4096; if (k && !syncs[k]) { syncs[k] = s; nsync = k; return k; } } fprintf(stderr, "[gl] sync table full\n"); abort(); }
+ static GLsync sync_of(uint32_t h) { return h && h < 4096 ? syncs[h] : NULL; }
+-void I__glFenceSync(CPU *c) { GLsync s = glFenceSync((GLenum)ARG(0), (GLbitfield)ARG(1)); RET(s ? sync_h(s) : 0); }
+-void I__glDeleteSync(CPU *c) { GLsync s = sync_of(ARG(0)); if (s) { glDeleteSync(s); syncs[ARG(0)] = NULL; } }
+-void I__glClientWaitSync(CPU *c) {   // (sync, flags, GLuint64 timeout = 2 slots)
++void I__glFenceSync(CPU *c) { GLQ_SYNC(I__glFenceSync); GLsync s = glFenceSync((GLenum)ARG(0), (GLbitfield)ARG(1)); RET(s ? sync_h(s) : 0); }
++void I__glDeleteSync(CPU *c) { GLQ_SYNC(I__glDeleteSync); GLsync s = sync_of(ARG(0)); if (s) { glDeleteSync(s); syncs[ARG(0)] = NULL; } }
++void I__glClientWaitSync(CPU *c) { GLQ_SYNC(I__glClientWaitSync);   // (sync, flags, GLuint64 timeout = 2 slots)
+     GLsync s = sync_of(ARG(0)); uint64_t t = (uint64_t)ARG(2) | ((uint64_t)ARG(3) << 32);
+     RET(s ? glClientWaitSync(s, (GLbitfield)ARG(1), t) : GL_ALREADY_SIGNALED);
+ }
+-void I__glWaitSync(CPU *c) { GLsync s = sync_of(ARG(0)); if (s) glWaitSync(s, (GLbitfield)ARG(1), GL_TIMEOUT_IGNORED); }
++void I__glWaitSync(CPU *c) { GLQ_SYNC(I__glWaitSync); GLsync s = sync_of(ARG(0)); if (s) glWaitSync(s, (GLbitfield)ARG(1), GL_TIMEOUT_IGNORED); }
+ // glGetStringi: guest copies, cached per index
+ // Features that are core in the host context (so no longer listed as extensions) but that the game looks up
+ // by name; they are appended after the host's own extensions, for glGetStringi and GL_NUM_EXTENSIONS alike.
+ static const char *core_ext_names[] = { "GL_ARB_texture_swizzle", "GL_EXT_texture_swizzle" };
+ #define NCORE_EXT 2
+ static GLint host_num_ext(void) { static GLint n = -1; if (n < 0) glGetIntegerv(GL_NUM_EXTENSIONS, &n); return n; }
+-void I__glGetIntegerv(CPU *c) {   // straight into guest memory (some pnames return arrays), then adjust GL_NUM_EXTENSIONS
++void I__glGetIntegerv(CPU *c) { GLQ_SYNC(I__glGetIntegerv);   // straight into guest memory (some pnames return arrays), then adjust GL_NUM_EXTENSIONS
+     GLenum pname = ARG(0); gl_trace("glGetIntegerv"); gl_trace_args("glGetIntegerv", c, 2);
+     if (!ARG(1)) return;
+     glGetIntegerv(pname, (GLint *)G2H(ARG(1)));
+     if (pname == GL_NUM_EXTENSIONS) { wr32(ARG(1), (uint32_t)(host_num_ext() + NCORE_EXT));
+         static int once; if (!once++) fprintf(stderr, "[gl] GL_NUM_EXTENSIONS: %d host + %d core\n", host_num_ext(), NCORE_EXT); }
+ }
+-void I__glGetStringi(CPU *c) {
++void I__glGetStringi(CPU *c) { GLQ_SYNC(I__glGetStringi);
+     static uint32_t ext[1024];
+     GLenum name = ARG(0); uint32_t i = ARG(1);
+     if (name == GL_EXTENSIONS && i >= (uint32_t)host_num_ext() && i < (uint32_t)host_num_ext() + NCORE_EXT) {
+@@ -1152,7 +1334,7 @@ static void gl_warm_program(GLuint p) {
+                 (double)ticks * tb.numer / tb.denom / 1e6, (double)worst * tb.numer / tb.denom / 1e6);
+     }
+ }
+-void I__glValidateProgram(CPU *c) {
++void I__glValidateProgram(CPU *c) { GLQ_SYNC(I__glValidateProgram);
+     gl_trace("glValidateProgram");
+     gl_enter(c);
+     GLuint p = ARG(0);
+@@ -1170,7 +1352,7 @@ void I__glValidateProgram(CPU *c) {
+ 
+ // Hitch logging: host time spent compiling/linking shaders, read and reset by the host every present
+ volatile uint64_t rt_hitch_shader_ticks; volatile uint32_t rt_hitch_shader_n;
+-void I__glCompileShader(CPU *c) { uint64_t t = mach_absolute_time(); glCompileShader_impl(c); rt_hitch_shader_ticks += mach_absolute_time() - t; rt_hitch_shader_n++; }
+-void I__glLinkProgram(CPU *c) { uint64_t t = mach_absolute_time(); glLinkProgram_impl(c); rt_hitch_shader_ticks += mach_absolute_time() - t; }
++void I__glCompileShader(CPU *c) { GLQ_SYNC(I__glCompileShader); uint64_t t = mach_absolute_time(); glCompileShader_impl(c); rt_hitch_shader_ticks += mach_absolute_time() - t; rt_hitch_shader_n++; }
++void I__glLinkProgram(CPU *c) { GLQ_SYNC(I__glLinkProgram); uint64_t t = mach_absolute_time(); glLinkProgram_impl(c); rt_hitch_shader_ticks += mach_absolute_time() - t; }
+ 
+ volatile uint64_t rt_hitch_io_ticks, rt_hitch_io_bytes, rt_hitch_unmap_ticks; volatile uint32_t rt_hitch_faults;
+diff --git a/mac32/runtime/host.m b/mac32/runtime/host.m
+index 59ff165..acab06d 100644
+--- a/mac32/runtime/host.m
++++ b/mac32/runtime/host.m
+@@ -24,6 +24,7 @@
+ #import <OpenGL/glext.h>
+ #define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED
+ #import <OpenGL/gl3.h>
++#include "glq.h"
+ #include "rt.h"
+ #include "tables.h"
+ #include "game32.h"
+@@ -134,6 +135,7 @@ static void present_shot(int n) {
+ volatile float host_screen_step_ms = 8.333f; // shortest refresh period of the screen the window is on (main thread)
+ static os_unfair_lock glass_lock = OS_UNFAIR_LOCK_INIT;
+ static void glass_note(double when) { // any thread; when = seconds, 0 if the frame was never shown
++    if (!rt_perf()) return;   // statistics for the log only
+     static double last, sum, sumsq, lo, hi;
+     static int n, on_step[5], between, dropped, calls;
+     os_unfair_lock_lock(&glass_lock);
+@@ -196,6 +198,9 @@ static void mfx_show(int on) {
+     mfx_view_shown = on;
+     dispatch_async(dispatch_get_main_queue(), ^{ mfx_view.hidden = !mfx_view_shown; });
+ }
++// The game blitted its frame to the window without MetalFX (no upscaling needed any more, e.g. after leaving
++// fullscreen): hide the Metal layer, or it keeps showing its last frame over the live GL picture.
++void host_mfx_release(void) { if (mfx_view_shown) { host_mfx_active = 0; mfx_show(0); } }
+ // One shareable BGRA image, w x h.
+ static IOSurfaceRef mfx_surface(int w, int h) {
+     NSDictionary *d = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4,
+@@ -376,9 +381,11 @@ static void mfx_make_view(NSView *parent) {   // main thread, at window creation
+ static GLuint probe_q[2];
+ static int probe_q_active = -1, probe_q_state = 0; // state: 0 untested, 1 working, -1 unavailable
+ static int probe_q_ended[2];
++static int probe_q_frames;                // frames timed since the query was (re)enabled: decides state 0 -> 1/-1
++volatile int host_hud_visible;            // overlay on screen (main thread sets it): GPU time is wanted while it is
+ static struct {
+     int n, gpu_n, b[4];
+-    double dt, gpu, gpu_max, gl, wait, cpu;
++    double dt, gpu, gpu_max, gl, wait, cpu, pcpu, sync_ms, syncs, full_ms;
+ } probe_acc;
+ static double probe_ms(uint64_t ticks) {
+     static mach_timebase_info_data_t tb;
+@@ -386,6 +393,15 @@ static double probe_ms(uint64_t ticks) {
+         mach_timebase_info(&tb);
+     return (double)ticks * tb.numer / tb.denom / 1e6;
+ }
++// The GPU timer query costs real time: glEndQuery makes Apple's GL-on-Metal flush and wait for a free command buffer
++// (measured in Black Ops: ~10% of the render thread, 57 -> 60 fps on the 60 Hz timer). So it runs only while the GPU
++// time is wanted: with RT32_HUD all the time, else while the overlay is visible (rt32_game.hud_key), also with
++// RT32_PERF (stutter hunting should not pay for it). RT32_NO_GPU_TIME=1 forces it off.
++static int probe_gpu_wanted(void) {
++    static int env = -1;
++    if (env < 0) env = getenv("RT32_NO_GPU_TIME") ? 0 : getenv("RT32_HUD") ? 2 : 1;
++    return env == 2 || (env == 1 && host_hud_visible);
++}
+ // Render thread, just before the frame is shown.
+ static void probe_before_swap(int present) {
+     extern volatile uint64_t gl_ticks_total, gl_slow_ticks;
+@@ -395,9 +411,12 @@ static void probe_before_swap(int present) {
+     // CPU time this thread used per frame. Unlike the frame interval it is not hidden by a frame-rate cap, so it
+     // shows small CPU savings (or costs) directly.
+     uint64_t cpu_now = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+-    if (probe_q_state == 0 && getenv("RT32_NO_GPU_TIME"))
+-        probe_q_state = -1;
+-    if (probe_q_state >= 0) {
++    int q_want = probe_gpu_wanted();
++    if (!q_want && probe_q_active >= 0) {   // overlay hidden: close the running query and stop timing
++        glEndQuery(GL_TIME_ELAPSED); probe_q_active = -1; probe_q_ended[0] = probe_q_ended[1] = 0;
++    }
++    if (q_want && probe_q_state >= 0) {
++        probe_q_frames++;
+         if (!probe_q[0]) {
+             while (glGetError()) {
+             }
+@@ -423,14 +442,14 @@ static void probe_before_swap(int present) {
+             }
+             probe_q_ended[other] = 0;
+         }
+-        if (probe_q_state == 0 && present > 30) { // decide once whether the driver really supports this
++        if (probe_q_state == 0 && probe_q_frames > 30) { // decide once whether the driver really supports this
+             GLenum e = glGetError();
+             probe_q_state = (e == GL_NO_ERROR && probe_acc.gpu_n > 0) ? 1 : -1;
+-            fprintf(stderr, "[frame] GPU timer query: %s (GL error 0x%x, %d results so far)\n",
++            if (rt_perf() || probe_q_state < 0) fprintf(stderr, "[frame] GPU timer query: %s (GL error 0x%x, %d results so far)\n",
+                     probe_q_state > 0 ? "working" : "NOT available, GPU time will not be reported", e, probe_acc.gpu_n);
+         }
+     }
+-    if (t_last) {
++    if (t_last && rt_perf()) {   // the rest only feeds the log statistics
+         double dt = probe_ms(now - t_last), gl = probe_ms(gl_ticks_total - gl_last),
+                wait = probe_ms(host_probe_wait_ticks), slow = probe_ms(gl_slow_ticks);
+         probe_acc.n++;
+@@ -439,12 +458,19 @@ static void probe_before_swap(int present) {
+         probe_acc.wait += wait;
+         if (cpu_now >= cpu_last)
+             probe_acc.cpu += (double)(cpu_now - cpu_last) / 1e6;
++        if (glq_running) {   // GL thread (glq.c): this runs on the GL thread; the render thread is measured from outside
++            static double pc_last; static uint64_t sy_last, st_last, ft_last; double pc = glq_producer_cpu_ms();
++            if (pc_last > 0) probe_acc.pcpu += pc - pc_last;
++            probe_acc.syncs += (double)(glq_syncs - sy_last); probe_acc.sync_ms += probe_ms(glq_sync_ticks - st_last);
++            probe_acc.full_ms += probe_ms(glq_full_ticks - ft_last);
++            pc_last = pc; sy_last = glq_syncs; st_last = glq_sync_ticks; ft_last = glq_full_ticks;
++        }
+         probe_acc.b[dt <= 18.0 ? 0 : dt <= 27.0 ? 1 : dt <= 36.0 ? 2 : 3]++;
+-        if (dt > 50.0)
++        if (dt > rt_hitch_ms())
+             fprintf(stderr,
+-                    "[hitch+] present #%d: GL calls %.1f ms of CPU, slowest single call %s %.1f ms | waiting for the "
++                    "[hitch+] %s present #%d: GL calls %.1f ms of CPU, slowest single call %s %.1f ms | waiting for the "
+                     "display %.1f ms | GPU (frame before) %.1f ms\n",
+-                    present, gl, gl_slow_name, slow, wait, (double)host_gpu_ms);
++                    rt_now(), present, gl, gl_slow_name, slow, wait, (double)host_gpu_ms);
+         if (probe_acc.n == 100) {
+             fprintf(stderr,
+                     "[frame] last 100 frames: interval %.1f ms | GPU avg %.1f max %.1f ms (%d samples) | GL calls %.1f "
+@@ -452,7 +478,10 @@ static void probe_before_swap(int present) {
+                     "slower | render thread CPU %.2f ms\n",
+                     probe_acc.dt / 100, probe_acc.gpu_n ? probe_acc.gpu / probe_acc.gpu_n : 0.0, probe_acc.gpu_max,
+                     probe_acc.gpu_n, probe_acc.gl / 100, probe_acc.wait / 100, probe_acc.b[0], probe_acc.b[1],
+-                    probe_acc.b[2], probe_acc.b[3], probe_acc.cpu / 100);
++                    probe_acc.b[2], probe_acc.b[3], glq_running ? probe_acc.pcpu / 100 : probe_acc.cpu / 100);
++            if (glq_running)
++                fprintf(stderr, "[glq] last 100 frames: GL thread CPU %.2f ms | render thread waited %.2f ms in %.0f sync calls and %.2f ms for ring space (per frame)\n",
++                        probe_acc.cpu / 100, probe_acc.sync_ms / 100, probe_acc.syncs / 100, probe_acc.full_ms / 100);
+             {
+                 extern volatile uint32_t gl_sh_new, gl_sh_repeat;
+                 extern volatile uint64_t gl_sh_new_ticks, gl_sh_repeat_ticks;
+@@ -478,7 +507,9 @@ static void probe_before_swap(int present) {
+ }
+ // Render thread, right after the frame was handed over: start timing the next one.
+ static void probe_after_swap(void) {
+-    if (probe_q_state < 0 || !probe_q[0])
++    if (probe_q_state < 0 || !probe_q[0] || probe_q_frames == 0)
++        return;
++    if (!probe_gpu_wanted())
+         return;
+     int next = probe_q_active < 0 ? 0 : 1 - probe_q_active;
+     glBeginQuery(GL_TIME_ELAPSED, probe_q[next]);
+@@ -492,11 +523,12 @@ static void probe_after_swap(void) {
+ static int capture_armed;
+ static int gl_samples_active_prev_check(void) { extern volatile int gl_samples_active; return gl_samples_active; }
+ void host_present(void) {
++    { extern void gl_blit_flush(void); gl_blit_flush(); }   // a resolve held back by the blit merge (gl.c)
+     static int n; n++; host_present_count = n;
+     CGLContextObj c = host_ctx ? host_ctx : CGLGetCurrentContext();
+     extern volatile uint32_t gl_calls_frame, gl_draws_frame;
+     GLenum err = glGetError();
+-    if (n == 1 || n % 300 == 0 || (err && n < 20))
++    if (n == 1 || (rt_perf() && n % 300 == 0) || (err && n < 20))
+         fprintf(stderr, "[host] present #%d: %u GL calls, %u draws this frame, glGetError=0x%x\n", n, gl_calls_frame, gl_draws_frame, err);
+     { // frame timer: average ms per present and GL calls/draws per frame, printed every 100 presents
+       static double t_last, t_acc; static uint64_t calls_acc, draws_acc; static int fr;
+@@ -511,13 +543,17 @@ void host_present(void) {
+             a += dt; k++; if (dt > w) w = dt; if (k == 30) { host_hud_ms = (float)(a / k); host_hud_worst = (float)w; a = 0; w = 0; k = 0; } }
+           extern volatile uint64_t rt_hitch_io_ticks, rt_hitch_io_bytes, rt_hitch_unmap_ticks; extern volatile uint32_t rt_hitch_faults;
+           double io_ms = (double)rt_hitch_io_ticks * tbi.numer / tbi.denom / 1e6, um_ms = (double)rt_hitch_unmap_ticks * tbi.numer / tbi.denom / 1e6;
+-          if (dt > 50.0) { hitches++; fprintf(stderr, "[hitch] present #%d: %.1f ms | shaders %.1f ms (%u) | movie %.1f ms | file I/O %.1f ms (%.2f MB) | unmap %.1f ms, %u page faults | %u draws\n",
+-                                              n, dt, sh_ms, rt_hitch_shader_n, bk_ms, io_ms, rt_hitch_io_bytes / 1e6, um_ms, rt_hitch_faults, gl_draws_frame); } }
++          if (dt > rt_hitch_ms() && rt_perf()) { hitches++; fprintf(stderr, "[hitch] %s present #%d: %.1f ms | shaders %.1f ms (%u) | movie %.1f ms | file I/O %.1f ms (%.2f MB) | unmap %.1f ms, %u page faults | %u draws\n",
++                                              rt_now(), n, dt, sh_ms, rt_hitch_shader_n, bk_ms, io_ms, rt_hitch_io_bytes / 1e6, um_ms, rt_hitch_faults, gl_draws_frame); } }
+       { extern volatile uint64_t rt_hitch_io_ticks, rt_hitch_io_bytes, rt_hitch_unmap_ticks; extern volatile uint32_t rt_hitch_faults;
+         { extern volatile uint64_t rt_perf_io_bytes; rt_perf_io_bytes += rt_hitch_io_bytes; }
+         rt_hitch_io_ticks = 0; rt_hitch_io_bytes = 0; rt_hitch_unmap_ticks = 0; rt_hitch_faults = 0; }
+       rt_hitch_shader_ticks = 0; rt_hitch_bink_ticks = 0; rt_hitch_shader_n = 0;
+       t_last = now;
++      if (fr == 100 && !rt_perf()) {   // statistics only go to the log with RT32_PERF: just start the next 100 frames
++          extern volatile uint32_t gl_tex_comp, gl_tex_plain, gl_tex_gen, gl_tex_del; extern volatile uint64_t rt_perf_io_bytes;
++          gl_tex_comp = gl_tex_plain = gl_tex_gen = gl_tex_del = 0; rt_perf_io_bytes = 0; worst = 0; hitches = 0;
++          t_acc = 0; calls_acc = draws_acc = 0; fr = 0; }
+       if (fr == 100) { extern volatile uint64_t gl_map_count, gl_readback_bytes, gl_unmap_bytes, gl_flush_bytes;
+                        static uint64_t m0, r0, u0, f0;
+                        fprintf(stderr, "[perf] present #%d: %.1f ms/frame (%.1f fps), %llu GL calls, %llu draws per frame | per frame: %llu maps, %.2f MB read back, %.2f MB unmap upload, %.2f MB flushed\n", n, t_acc / fr,
+@@ -602,7 +638,9 @@ void host_present(void) {
+ 
+ // ---- performance overlay ----
+ // Apple's Metal HUD does not attach to an OpenGL game, so this is our own: a small click-through child window in the
+-// top-left corner. RT32_HUD=1 shows it at launch; with RT32_HUD set (to any value), F12 toggles it.
++// top-left corner. RT32_HUD=1 shows it at launch; with RT32_HUD set (to any value), F12 toggles it. A game can also
++// name a key for players (rt32_game.hud_key, a macOS key code): it toggles the overlay without any environment, and
++// the GPU timer query then runs only while the overlay is visible (probe_gpu_wanted).
+ // It is a separate borderless window attached to the game window (a "child window"), not something drawn by the game:
+ // that way it costs the renderer nothing and cannot disturb the game's GL state. A timer refreshes it twice a second.
+ // Line 1: fps and frame time averaged over the last 30 frames, and the slowest of those 30 (host_present fills these).
+@@ -634,7 +672,8 @@ static void hud_update(void) {
+ static void hud_toggle(void) {
+     NSWindow *pw = game_view.window; if (!pw) return;
+     if (hud_win) { [hud_timer invalidate]; hud_timer = nil; [pw removeChildWindow:hud_win]; [hud_win orderOut:nil]; hud_win = nil; hud_label = nil;
+-                   fprintf(stderr, "[hud] off\n"); return; }
++                   host_hud_visible = 0; host_gpu_ms = 0; fprintf(stderr, "[hud] off\n"); return; }
++    host_hud_visible = 1;
+     hud_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 300, 60) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+     hud_win.opaque = NO; hud_win.backgroundColor = [NSColor clearColor]; hud_win.ignoresMouseEvents = YES; hud_win.hasShadow = NO;
+     hud_win.releasedWhenClosed = NO;
+@@ -649,7 +688,7 @@ static void hud_toggle(void) {
+     hud_update();
+     hud_timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) { hud_update(); }];
+     [[NSRunLoop mainRunLoop] addTimer:hud_timer forMode:NSRunLoopCommonModes];
+-    fprintf(stderr, "[hud] on (F12 toggles)\n");
++    fprintf(stderr, "[hud] on\n");
+ }
+ static NSCursor *blank_cursor(void) {
+     static NSCursor *c;
+@@ -663,6 +702,7 @@ static void hud_toggle(void) {
+ extern void rt_hid_key_event(uint16_t mac_keycode, int down);
+ extern void rt_hid_pump(CPU *c);
+ extern void rt_carbon_key(uint16_t keycode, uint8_t ch, uint32_t mods, int down);
++extern void rt_carbon_modifiers(uint32_t mods);
+ extern void rt_carbon_mouse(uint32_t kind, float lx, float ly, float dx, float dy, int button, int clicks, int wheel, uint32_t mods);
+ extern void rt_mouse_state(float lx, float ly, uint32_t buttons);
+ static float last_lx, last_ly;   // last mouse position in engine coordinates (for button and wheel events)
+@@ -682,6 +722,54 @@ @interface RT32View : NSOpenGLView
+ @property (strong) NSTimer *timer;
+ @end
+ 
++// ---- "panel" fullscreen (rt32_game.fullscreen_panel) ----
++// A macOS fullscreen Space always leaves out the strip beside a MacBook's camera notch (3024x1898 of 3024x1964), so the
++// native resolution could not fill the screen. Instead, the game's fullscreen turns the window borderless, puts it
++// above the menu bar and sizes it to the whole screen; the menu bar and Dock are hidden while the game is in front.
++// When another app comes forward the window drops to the normal level so it does not cover that app.
++static int host_panel_full;          // 1 while the window is in panel fullscreen
++static NSRect host_panel_saved;      // window frame before
++static NSWindowStyleMask host_panel_saved_mask;
++static int panel_mode(void) {
++    static int m = -1;
++    if (m < 0) { const char *e = getenv("RT32_FULLSCREEN"); m = rt32_game.fullscreen_panel && !(e && !strcmp(e, "space")); }
++    return m;
++}
++static void panel_apply_front(NSWindow *w, BOOL front) {
++    if (!host_panel_full) return;
++    w.level = front ? NSMainMenuWindowLevel + 1 : NSNormalWindowLevel;
++    @try { NSApp.presentationOptions = front ? (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar) : NSApplicationPresentationDefault; }
++    @catch (NSException *e) { fprintf(stderr, "[host] presentation options refused: %s\n", e.reason.UTF8String); }
++}
++static void panel_set(NSWindow *w, BOOL on) {
++    if (on == (BOOL)host_panel_full) return;
++    if (on) {
++        host_panel_saved = w.frame; host_panel_saved_mask = w.styleMask;
++        NSScreen *sc = w.screen ?: [NSScreen mainScreen];
++        host_panel_full = 1;
++        w.styleMask = NSWindowStyleMaskBorderless;
++        panel_apply_front(w, YES);
++        [w setFrame:sc.frame display:YES];
++        [w makeKeyAndOrderFront:nil];
++        [w makeFirstResponder:w.contentView];
++    } else {
++        panel_apply_front(w, NO);
++        host_panel_full = 0;
++        w.styleMask = host_panel_saved_mask;
++        [w setFrame:host_panel_saved display:YES];
++        [w makeFirstResponder:w.contentView];
++    }
++    NSSize px = [w.contentView convertSizeToBacking:((NSView *)w.contentView).bounds.size];
++    fprintf(stderr, "[host] panel fullscreen %s, surface %gx%g pixels\n", on ? "ON" : "off", px.width, px.height);
++}
++@interface RT32Window : NSWindow
++@end
++@implementation RT32Window
++- (BOOL)canBecomeKeyWindow { return YES; }    // borderless windows normally cannot take keyboard input
++- (BOOL)canBecomeMainWindow { return YES; }
++- (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)s { return host_panel_full ? r : [super constrainFrameRect:r toScreen:s]; }
++@end
++
+ @implementation RT32View
+ - (BOOL)acceptsFirstResponder { return YES; }
+ 
+@@ -728,7 +816,10 @@ - (void)startEngine {
+         }
+         fprintf(stderr, "[host] RT32_PACE=display needs macOS 14 or later; using the 60 Hz timer\n");
+     }
+-    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60.0 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
++    double hz = 60;   // free-running: a 1 ms timer whose fires coalesce while a frame runs, so the next frame starts right away
++    if ((pace && !strcmp(pace, "free")) || (rt32_game.pace_free && !(pace && !strcmp(pace, "timer")))) {
++        hz = 1000; fprintf(stderr, "[host] frame pacing: free-running (the game's own frame limit and the display set the rate; RT32_PACE=timer: 60 Hz timer)\n"); }
++    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / hz target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+     [[NSRunLoop currentRunLoop] addTimer:self.timer forMode:NSEventTrackingRunLoopMode];
+ }
+ 
+@@ -790,12 +881,29 @@ - (void)updateSurfaceMapping {
+ 
+ // Follow the game's own fullscreen setting (only when it changes, so the green button keeps working).
+ - (void)followEngineFullscreen {
+-    static int last = -1;
++    static int last = -1, shown = -1;
++    {   // log what macOS actually did (the toggle is animated and lands a few frames later)
++        int full = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
++        if (full != shown) { shown = full; NSSize px = [self convertSizeToBacking:self.bounds.size];
++            fprintf(stderr, "[host] macOS fullscreen %s, surface %gx%g pixels\n", full ? "ON" : "off", px.width, px.height); }
++    }
+     int windowed = game32_windowed(gcpu);
+     if (windowed == last) return;
++    if (panel_mode()) {
++        if (!windowed && ![NSApp isActive]) { static int said; if (!said++) fprintf(stderr, "[host] game wants fullscreen: waiting until the app is active\n"); return; }
++        if (self.window.styleMask & NSWindowStyleMaskFullScreen) [self.window toggleFullScreen:nil];   // leave a Space first (green button)
++        else { fprintf(stderr, "[host] game wants %s\n", windowed ? "a window" : "fullscreen (whole panel)"); panel_set(self.window, !windowed); }
++        if (!(self.window.styleMask & NSWindowStyleMaskFullScreen)) last = windowed;
++        return;
++    }
+     BOOL isFull = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+-    if (last != -1 && windowed == isFull) [self.window toggleFullScreen:nil];
+-    else if (last == -1 && !windowed && !isFull) [self.window toggleFullScreen:nil];
++    if ((last != -1 && windowed == isFull) || (last == -1 && !windowed && !isFull)) {
++        // macOS ignores toggleFullScreen for an app that is not active (e.g. started from a terminal in the
++        // background): wait until it is, rather than recording the change as done.
++        if (![NSApp isActive]) { static int said; if (!said++) fprintf(stderr, "[host] game wants %s: waiting until the app is active\n", windowed ? "a window" : "fullscreen"); return; }
++        fprintf(stderr, "[host] game wants %s: toggling macOS fullscreen\n", windowed ? "a window" : "fullscreen");
++        [self.window toggleFullScreen:nil];
++    }
+     last = windowed;
+ }
+ 
+@@ -805,7 +913,7 @@ - (void)followEngineFullscreen {
+ - (void)fitWindowToEngineWidth:(float)w height:(float)h {
+     NSWindow *win = [self window];
+     win.contentAspectRatio = NSMakeSize(w, h);
+-    if (win.styleMask & NSWindowStyleMaskFullScreen) return;   // fullscreen: the mapping handles it
++    if ((win.styleMask & NSWindowStyleMaskFullScreen) || host_panel_full) return;   // fullscreen: the mapping handles it
+     CGFloat scale = win.backingScaleFactor > 0 ? win.backingScaleFactor : 1;
+     NSSize pts = NSMakeSize(w / scale, h / scale);
+     NSRect vis = (win.screen ?: [NSScreen mainScreen]).visibleFrame;
+@@ -896,6 +1004,8 @@ - (void)keyDown:(NSEvent *)e {
+     if (scripted() || [e isARepeat]) return;
+     // F12 and F9 belong to the game unless the overlay (RT32_HUD set) or MetalFX (rt32_game.metalfx) is in use
+     if ([e keyCode] == 111 && getenv("RT32_HUD")) { hud_toggle(); return; }   // F12: performance overlay
++    // rt32_game.hud_key: the overlay for players, no environment needed
++    if (rt32_game.hud_key && [e keyCode] == rt32_game.hud_key) { hud_toggle(); return; }
+     if ([e keyCode] == 101 && rt32_game.metalfx) { host_mfx_off = !host_mfx_off; fprintf(stderr, "[mfx] F9: switched to %s at present #%d\n", host_mfx_off ? "PLAIN STRETCH" : "METALFX", host_present_count); return; }
+     if ([e keyCode] == 42 && getenv("RT32_DUMP_TARGETS")) { capture_armed = 1; fprintf(stderr, "[host] capture armed (next Return or click)\n"); NSBeep(); return; }   // backslash: arm capture
+     if (capture_armed && [e keyCode] == 36) { capture_armed = 0; host_capture_request = 1; }
+@@ -903,7 +1013,9 @@ - (void)keyDown:(NSEvent *)e {
+     { NSString *s = [e characters]; rt_carbon_key([e keyCode], s.length ? (uint8_t)[s characterAtIndex:0] : 0, carbon_mods([e modifierFlags]), 1); }
+     game32_key(gcpu, 1, [self keyChar:e], (uint32_t)[e modifierFlags]);
+ }
+-- (void)keyUp:(NSEvent *)e { if (scripted()) return; rt_hid_key_event([e keyCode], 0);
++- (void)keyUp:(NSEvent *)e { if (scripted()) return;
++    if (rt32_game.hud_key && [e keyCode] == rt32_game.hud_key) return;   // its press went to the overlay
++    rt_hid_key_event([e keyCode], 0);
+     { NSString *s = [e characters]; rt_carbon_key([e keyCode], s.length ? (uint8_t)[s characterAtIndex:0] : 0, carbon_mods([e modifierFlags]), 0); } game32_key(gcpu, 0, [self keyChar:e], (uint32_t)[e modifierFlags]); }
+ - (void)flagsChanged:(NSEvent *)e {
+     if (scripted()) return;
+@@ -914,6 +1026,9 @@ - (void)flagsChanged:(NSEvent *)e {
+         BOOL now = (f & mask[i]) != 0;
+         if (now != was[i]) { game32_modifier(gcpu, i, now); was[i] = now; rt_hid_key_event((uint16_t)[e keyCode], now); }
+     }
++    static uint32_t was_carbon;   // Carbon games: one modifiers-changed event per change (cf.c)
++    uint32_t cm = carbon_mods(f);
++    if (cm != was_carbon) { was_carbon = cm; rt_carbon_modifiers(cm); }
+ }
+ 
+ // AppKit calls these on the main thread whenever the surface changes. Serialise with the render thread's GL calls.
+@@ -993,6 +1108,8 @@ - (void)scriptedInput:(int)frame {
+         } else if (!strncmp(act, "pad:", 4)) { // controller buttons (XInput bits, e.g. 0x1000 = A) held for 12 polls
+             host_pad_script((uint16_t)strtoul(act + 4, NULL, 0), 12);
+         }
++        else if (!strcmp(act, "hud")) hud_toggle();   // the overlay key (rt32_game.hud_key), for scripted tests
++        else if (!strncmp(act, "focus:", 6)) rt_carbon_window(atoi(act + 6) != 0);   // window deactivated (0) / activated (1), as on Cmd-Tab
+         else if (!strncmp(act, "key:", 4)) {
+             uint32_t k = (uint32_t)(act[4] == '#' ? strtoul(act + 5, NULL, 0) : (uint8_t)act[4]);
+             game32_key(gcpu, 1, k, 0); game32_key(gcpu, 0, k, 0);
+@@ -1047,7 +1164,7 @@ - (void)applicationDidFinishLaunching:(NSNotification *)n {
+         NSOpenGLPFADepthSize, 24, NSOpenGLPFAStencilSize, 8, 0 };
+     NSOpenGLPixelFormat *pf = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
+     NSRect frame = NSMakeRect(0, 0, rt32_game.width > 0 ? rt32_game.width : 1024, rt32_game.height > 0 ? rt32_game.height : 768);
+-    self.window = [[NSWindow alloc] initWithContentRect:frame
++    self.window = [[RT32Window alloc] initWithContentRect:frame
+                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
+                                                 backing:NSBackingStoreBuffered defer:NO];
+     self.window.title = @(rt32_game.name ? rt32_game.name : "Game");
+@@ -1067,6 +1184,9 @@ - (void)applicationDidFinishLaunching:(NSNotification *)n {
+     [NSApp activateIgnoringOtherApps:YES];
+ }
+ - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { return YES; }
++// panel fullscreen: stay on top only while the game is the active app
++- (void)applicationDidResignActive:(NSNotification *)n { panel_apply_front(self.window, NO); }
++- (void)applicationDidBecomeActive:(NSNotification *)n { panel_apply_front(self.window, YES); }
+ @end
+ 
+ // The user's copy of the original Mac game. Remembered once chosen.
+@@ -1075,6 +1195,15 @@ - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { ret
+ }
+ static BOOL valid_game(NSString *p) { return [[NSFileManager defaultManager] fileExistsAtPath:bundle_exe(p)]; }
+ static NSString *find_game(void) {
++    // Installed inside the game's own folder (e.g. in place of its launcher, so the store's Play button starts the
++    // port): the game is then found next to the executable, wherever that store library lives.
++    if (rt32_game.app_bundle) {
++        NSString *dir = [[NSBundle mainBundle].executablePath stringByDeletingLastPathComponent];
++        for (int up = 0; up < 5 && dir.length > 1; up++, dir = [dir stringByDeletingLastPathComponent]) {
++            NSString *p = [dir stringByAppendingPathComponent:@(rt32_game.app_bundle)];
++            if (valid_game(p)) return p;
++        }
++    }
+     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+     NSString *saved = [ud stringForKey:@"GamePath"];
+     if (saved && valid_game(saved)) return saved;
+@@ -1155,8 +1284,34 @@ static int check_game_binary(const char *path, BOOL interactive) {
+     return 0;
+ }
+ 
++// debug.txt in the game's support folder (~/Library/Application Support/<support_dir>/debug.txt): one VAR=value per
++// line ('#' starts a comment), set as environment variables at start-up unless already set. A game started from its
++// store gets no environment of its own, so this is how a player switches diagnostics on (e.g. RT32_PERF=1,
++// RT32_HITCH_MS=30, RT32_STALL_MS=60) and off again (delete the file). Read before anything looks at the environment.
++static char debug_vars[1024];
++static void load_debug_file(void) {
++    const char *home = getenv("HOME");
++    if (!home || !rt32_game.support_dir) return;
++    char p[2048]; snprintf(p, sizeof p, "%s/Library/Application Support/%s/debug.txt", home, rt32_game.support_dir);
++    FILE *f = fopen(p, "r"); if (!f) return;
++    char line[512]; size_t o = 0;
++    while (fgets(line, sizeof line, f)) {
++        char *h = strchr(line, '#'); if (h) *h = 0;
++        char *k = line; while (*k == ' ' || *k == '\t') k++;
++        char *eq = strchr(k, '='); if (!eq || eq == k) continue;
++        *eq = 0; char *v = eq + 1;
++        for (char *e = k + strlen(k); e > k && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
++        while (*v == ' ' || *v == '\t') v++;
++        for (char *e = v + strlen(v); e > v && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
++        setenv(k, v, 0);
++        if (o < sizeof debug_vars - 1) o += (size_t)snprintf(debug_vars + o, sizeof debug_vars - o, " %s=%s", k, getenv(k));
++    }
++    fclose(f);
++}
++
+ int main(int argc, const char **argv) {
+     @autoreleasepool {
++        load_debug_file();
+         const char *bin = argc > 2 && argv[1][0] != '-' ? argv[1] : NULL;
+         const char *res = argc > 2 && argv[1][0] != '-' ? argv[2] : NULL;
+         static char binbuf[2048];
+@@ -1165,10 +1320,14 @@ int main(int argc, const char **argv) {
+             if (!isatty(2)) {
+                 NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:
+                     [NSString stringWithFormat:@"Library/Logs/%s.log", rt32_game.log_name ? rt32_game.log_name : "recomp32"]];
++                // keep the previous session's log (a stutter reported after a restart is still in it)
++                NSString *prev = [[log stringByDeletingPathExtension] stringByAppendingString:@".prev.log"];
++                rename(log.UTF8String, prev.UTF8String);
+                 freopen(log.UTF8String, "w", stderr); freopen(log.UTF8String, "a", stdout);
+                 setvbuf(stdout, NULL, _IONBF, 0); setvbuf(stderr, NULL, _IONBF, 0);   // a freeze must not lose the last lines
+             }
+             NSString *game = find_game();
++            if (debug_vars[0]) fprintf(stderr, "[host] debug.txt:%s\n", debug_vars);
+             if (!game) return 1;
+             snprintf(binbuf, sizeof binbuf, "%s", bundle_exe(game).UTF8String);
+             snprintf(resources_dir, sizeof resources_dir, "%s/Contents/Resources", game.UTF8String);
+diff --git a/mac32/runtime/libc2.c b/mac32/runtime/libc2.c
+index d088218..3fe85fa 100644
+--- a/mac32/runtime/libc2.c
++++ b/mac32/runtime/libc2.c
+@@ -2,6 +2,7 @@
+ // More libSystem shims: files/dirs (i386 struct layouts), formatted I/O, 64-bit math helpers,
+ // sorting with guest callbacks, sockets (disabled), misc.
+ #include "rt.h"
++#include <pthread.h>
+ #include "tables.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -252,12 +253,26 @@ void I__getcwd(CPU *c) {
+     strcpy(S(dst), b); RET(dst);
+ }
+ // mmap: guest gets a private copy (writes are not written back; MAP_SHARED writers use msync)
++// mmap/munmap on the guest heap. Mappings are page aligned like the real ones (Black Ops' VirtualAlloc emulation
++// reserves with mmap and later commits pages at page-rounded addresses inside the reservation). A table maps each
++// aligned base to its heap block; munmap of a whole mapping frees it, a partial munmap zero-fills the range
++// (fresh pages read as zero, as after a real unmap + remap).
++#define MMAP_SLOTS (1 << 16)
++static struct { uint32_t base, raw, len; } mmaps[MMAP_SLOTS];
++static pthread_mutex_t mmap_lock = PTHREAD_MUTEX_INITIALIZER;
++static uint32_t mmap_hash(uint32_t base) { return ((base >> 12) * 2654435761u) >> 16; }
+ void I__mmap_UNIX2003(CPU *c) {
+     uint32_t len = ARG(1); int flags = (int)ARG(3), fd = (int)ARG(4);
+     off_t off = (off_t)(int64_t)ARG64(5);
+-    uint32_t g = gmalloc(len);
++    uint32_t raw = gmalloc(len + 0x1000), g = (raw + 0xFFFu) & ~0xFFFu;
+     memset(M + g, 0, len);
+     if (!(flags & MAP_ANON) && fd >= 0) { ssize_t r = pread(fd, M + g, len, off); (void)r; }
++    pthread_mutex_lock(&mmap_lock);
++    uint32_t h = mmap_hash(g), i;
++    for (i = 0; i < MMAP_SLOTS && mmaps[(h + i) & (MMAP_SLOTS - 1)].base; i++) {}
++    if (i == MMAP_SLOTS) { fprintf(stderr, "[mmap] mapping table full\n"); abort(); }
++    h = (h + i) & (MMAP_SLOTS - 1); mmaps[h].base = g; mmaps[h].raw = raw; mmaps[h].len = len;
++    pthread_mutex_unlock(&mmap_lock);
+     RET(g);
+ }
+ void I__msync_UNIX2003(CPU *c) { RET(0); }
+@@ -374,7 +389,21 @@ void I____fixunssfdi(CPU *c) {   // float -> unsigned 64-bit, result in edx:eax
+ void I____isfinitef(CPU *c) { float f = ARGF(0); RET((f == f && f - f == 0) ? 1 : 0); }
+ // ---- end additions ----
+ // munmap pairs with the gmalloc-backed mmap above
+-void I__munmap_UNIX2003(CPU *c) { if (ARG(0)) gfree(ARG(0)); RET(0); }
++void I__munmap_UNIX2003(CPU *c) {
++    uint32_t a = ARG(0), len = ARG(1), raw = 0;
++    if (!a) { RET(0); return; }
++    pthread_mutex_lock(&mmap_lock);
++    uint32_t h = mmap_hash(a);
++    for (uint32_t i = 0; i < MMAP_SLOTS; i++) {
++        uint32_t k = (h + i) & (MMAP_SLOTS - 1);
++        if (!mmaps[k].base) break;
++        if (mmaps[k].base == a && len >= mmaps[k].len) { raw = mmaps[k].raw; mmaps[k].base = 1; break; }   // 1 = deleted slot
++    }
++    pthread_mutex_unlock(&mmap_lock);
++    if (raw) gfree(raw);
++    else memset(M + a, 0, len);   // partial unmap inside a mapping
++    RET(0);
++}
+ 
+ // Darwin memset_pattern4/8/16(void *b, const void *pattern, size_t len): repeat the pattern, last copy truncated
+ static void memset_pat(CPU *c, uint32_t psz) {
+diff --git a/mac32/runtime/objc.c b/mac32/runtime/objc.c
+index 7920a94..c7da3cf 100644
+--- a/mac32/runtime/objc.c
++++ b/mac32/runtime/objc.c
+@@ -3,6 +3,7 @@
+ // ⚠ Untested. In this old ABI __cls_refs entries stay as pointers to the class NAME string and selectors are pointers to the
+ // selector string (no dyld fix-up runs), so classes are recognised by looking at the string the receiver points to.
+ #include "rt.h"
++#include "glq.h"
+ #include "tables.h"
+ #include "game32.h"
+ #include <stdio.h>
+@@ -74,6 +75,11 @@ static int common(CPU *c, uint32_t self, const char *sel) {
+ }
+ 
+ 
++int rt_objc_bridge(CPU *c, uint32_t self, int is_class, const char *cls, const char *sel) __attribute__((weak));
++// Optional autorelease pools for bridged objects (game/rt_objc.c): push/pop per NSAutoreleasePool, -autorelease on a handle
++void rt_objc_pool_push(void) __attribute__((weak));
++void rt_objc_pool_pop(void) __attribute__((weak));
++void rt_objc_autorelease(uint32_t h) __attribute__((weak));
+ // Toll-free bridged objects (NSData/NSString/NSArray/NSDictionary...) are CF objects behind CF handles.
+ #include <CoreFoundation/CoreFoundation.h>
+ uint32_t cf_export_handle(const void *o); const void *cf_export_obj(uint32_t h); int cf_is_handle(uint32_t h);
+@@ -83,6 +89,7 @@ static int cf_message(CPU *c, uint32_t self, const char *sel) {
+     CFTypeRef o = cf_export_obj(self);
+     if (!strcmp(sel, "retain")) { cf_export_retain(self); RET(self); return 1; }
+     if (!strcmp(sel, "release")) { cf_export_release(self); RET(0); return 1; }
++    if (!strcmp(sel, "autorelease") && rt_objc_autorelease) { rt_objc_autorelease(self); RET(self); return 1; }
+     if (!strcmp(sel, "autorelease") || !strcmp(sel, "self") || !strcmp(sel, "copy")) { RET(self); return 1; }
+     if (o && CFGetTypeID(o) == CFDataGetTypeID()) {
+         if (!strcmp(sel, "length")) { RET((uint32_t)CFDataGetLength(o)); return 1; }
+@@ -96,7 +103,11 @@ static int cf_message(CPU *c, uint32_t self, const char *sel) {
+     if (o && CFGetTypeID(o) == CFArrayGetTypeID()) {
+         if (!strcmp(sel, "count")) { RET((uint32_t)CFArrayGetCount(o)); return 1; }
+         if (!strcmp(sel, "objectAtIndex:")) { CFTypeRef v = CFArrayGetValueAtIndex(o, (CFIndex)ARG(2)); RET(v ? cf_export_handle(CFRetain(v)) : 0); return 1; }
++        if (!strcmp(sel, "lastObject") || !strcmp(sel, "firstObject")) {   // nil for an empty array (added for Black Ops)
++            CFIndex n = CFArrayGetCount(o); CFTypeRef v = n ? CFArrayGetValueAtIndex(o, sel[0] == 'l' ? n - 1 : 0) : NULL;
++            RET(v ? cf_export_handle(CFRetain(v)) : 0); return 1; }
+     }
++    if (rt_objc_bridge && rt_objc_bridge(c, self, 0, NULL, sel)) return 1;
+     fprintf(stderr, "[objc] unimplemented -[%s %s] on a CF object (called from %s)\n",
+             o ? "<CF type>" : "<dead CF handle>", sel, rt_func_name(rd32(c->esp)));
+     abort();
+@@ -106,6 +117,8 @@ static int nsdata_class(CPU *c, const char *cls, const char *sel) {   // +[NSDat
+     if (!strcmp(sel, "dataWithBytes:length:")) { RET(cf_export_handle(CFDataCreate(NULL, ARG(2) ? (const UInt8 *)G2H(ARG(2)) : NULL, (CFIndex)ARG(3)))); return 1; }
+     return 0;
+ }
++// Optional bridge to the host's real Foundation classes (a game may provide it; Black Ops does, game/rt_objc.c).
++int rt_objc_bridge(CPU *c, uint32_t self, int is_class, const char *cls, const char *sel) __attribute__((weak));
+ static void dispatch(CPU *c) {
+     uint32_t self = ARG(0); const char *sel = cstr(ARG(1));
+     Obj *o = obj_of(self);
+@@ -116,14 +129,25 @@ static void dispatch(CPU *c) {
+         if (!strcmp(sel, "alloc") && !strcmp(cls, "NSData")) {   // class-cluster placeholder: init returns a CFData,
+             static uint32_t ph; if (!ph) ph = new_obj("NSData");      // so one shared, stateless placeholder suffices
+             RET(ph); return; }
++        if (!strcmp(cls, "NSAutoreleasePool") && (!strcmp(sel, "alloc") || !strcmp(sel, "new"))) {   // one shared fake pool
++            static uint32_t pool; if (!pool) pool = new_obj("NSAutoreleasePool");
++            if (rt_objc_pool_push) rt_objc_pool_push();
++            RET(pool); return; }
++        if (rt_objc_bridge && !ui_class(cls) && strncmp(cls, "NSOpenGL", 8) && rt_objc_bridge(c, self, 1, cls, sel)) return;
+         if (!strcmp(sel, "alloc") || !strcmp(sel, "new")) { RET(new_obj(cls)); return; }
+         if (!strcmp(sel, "class")) { RET(self); return; }
+         if (nsdata_class(c, cls, sel)) return;
+         if (!strcmp(cls, "NSOpenGLContext")) {
+-            if (!strcmp(sel, "clearCurrentContext")) { CGLSetCurrentContext(NULL); RET(0); return; }
++            if (!strcmp(sel, "clearCurrentContext")) { if (!glq_bind(0)) CGLSetCurrentContext(NULL); RET(0); return; }
+             if (!strcmp(sel, "currentContext")) {
+                 static uint32_t cur; if (!cur) cur = new_obj("NSOpenGLContext"); RET(cur); return; }
+         }
++        if (!strcmp(cls, "NSAlert") && !strncmp(sel, "alertWithMessageText:", 21)) {   // log the text (added for Black Ops)
++            char m[1024] = "", t[2048] = "";
++            if (ARG(2) && cf_is_handle(ARG(2))) CFStringGetCString((CFStringRef)cf_export_obj(ARG(2)), m, sizeof m, kCFStringEncodingUTF8);
++            if (ARG(6) && cf_is_handle(ARG(6))) CFStringGetCString((CFStringRef)cf_export_obj(ARG(6)), t, sizeof t, kCFStringEncodingUTF8);
++            fprintf(stderr, "[ALERT] %s | %s (NSAlert, from %s)\n", m, t, rt_func_name(rd32(c->esp)));
++        }
+         if (ui_default(c, cls, 1, sel, self)) return;
+         if (!strcmp(sel, "retain") || !strcmp(sel, "release") || !strcmp(sel, "autorelease")) {   // memory management on a class
+             static int n; if (n++ < 5) fprintf(stderr, "[objc] +[%s %s] treated as a no-op (called from %s)\n", cls, sel, rt_func_name(rd32(c->esp)));
+@@ -132,8 +156,22 @@ static void dispatch(CPU *c) {
+         die(c, cls, 1, sel);
+     }
+     if (!o && cf_message(c, self, sel)) return;
+-    if (!o) { fprintf(stderr, "[objc] message %s to unknown receiver 0x%x\n", sel, self); abort(); }
++    if (!o) { fprintf(stderr, "[objc] message %s to unknown receiver 0x%x (called from %s)\n", sel, self, rt_func_name(rd32(c->esp))); abort(); }
++    if (!strcmp(o->cls, "NSAutoreleasePool") && (!strcmp(sel, "release") || !strcmp(sel, "drain"))) {
++        if (rt_objc_pool_pop) rt_objc_pool_pop();
++        RET(0); return; }
+     if (common(c, self, sel)) return;
++    // NSString / NSMutableString: like NSData, -init... returns the real (bridged) CFString (added for Black Ops)
++    if ((!strcmp(o->cls, "NSString") || !strcmp(o->cls, "NSMutableString")) && !strncmp(sel, "init", 4)) {
++        const char *cs = NULL; CFStringEncoding enc = kCFStringEncodingUTF8;
++        if (!strcmp(sel, "initWithCString:encoding:")) { cs = ARG(2) ? cstr(ARG(2)) : ""; enc = CFStringConvertNSStringEncodingToEncoding(ARG(3)); }
++        else if (!strcmp(sel, "initWithUTF8String:") || !strcmp(sel, "initWithCString:")) cs = ARG(2) ? cstr(ARG(2)) : "";
++        if (cs) {
++            CFStringRef str = CFStringCreateWithCString(NULL, cs, enc);
++            if (!str) str = CFStringCreateWithCString(NULL, cs, kCFStringEncodingMacRoman);
++            RET(cf_export_handle(str)); return;
++        }
++    }
+     if (!strcmp(o->cls, "NSData") && !strcmp(sel, "initWithBytes:length:")) {   // init returns the real (bridged) CFData
+         RET(cf_export_handle(CFDataCreate(NULL, ARG(2) ? (const UInt8 *)G2H(ARG(2)) : NULL, (CFIndex)ARG(3)))); return; }
+     if (!strcmp(o->cls, "NSOpenGLPixelFormat")) {
+@@ -146,10 +184,10 @@ static void dispatch(CPU *c) {
+     }
+     if (!strcmp(o->cls, "NSOpenGLContext")) {                      // the host's context is already current (guest handle 1)
+         if (!strcmp(sel, "initWithFormat:shareContext:")) { RET(self); return; }
+-        if (!strcmp(sel, "makeCurrentContext")) { extern void *host_cgl_context(void); extern void host_note_gl_bind(void); host_note_gl_bind(); CGLSetCurrentContext((CGLContextObj)host_cgl_context()); RET(0); return; }
++        if (!strcmp(sel, "makeCurrentContext")) { extern void *host_cgl_context(void); extern void host_note_gl_bind(void); if (glq_bind(1)) { RET(0); return; } host_note_gl_bind(); CGLSetCurrentContext((CGLContextObj)host_cgl_context()); RET(0); return; }
+         if (!strcmp(sel, "update") || !strcmp(sel, "clearDrawable") ||
+             !strcmp(sel, "setView:") || !strcmp(sel, "setValues:forParameter:")) { RET(0); return; }
+-        if (!strcmp(sel, "flushBuffer")) { host_present(); RET(0); return; }
++        if (!strcmp(sel, "flushBuffer")) { glq_present(); RET(0); return; }
+         if (!strcmp(sel, "CGLContextObj")) { RET(1); return; }
+     }
+     if (ui_default(c, o->cls, 0, sel, self)) return;
+diff --git a/mac32/runtime/rt.c b/mac32/runtime/rt.c
+index 0bd97eb..f40d8dc 100644
+--- a/mac32/runtime/rt.c
++++ b/mac32/runtime/rt.c
+@@ -8,6 +8,7 @@
+ #include <sys/mman.h>
+ #include <signal.h>
+ #include <unistd.h>
++#include <time.h>
+ 
+ _Thread_local CPU *rt_cur;
+ // ---- RT32_MEMWATCH: catch guest writes to an address range (debug) ----
+@@ -177,10 +178,19 @@ void call_ind(CPU *c, uint32_t t) {
+         if (hostfns[i]) hostfns[i](c); else hostfns_ctx[i](c, hostctx[i]);
+         C.esp += 4; return;
+     }
++    // Direct-mapped cache in front of the binary search (≈ 15 dependent loads over ~20k functions): each slot holds
++    // target << 32 | (index + 1) in one 64-bit word, so threads racing on a slot never see a torn pair.
++    static uint64_t ccache[4096];
++    uint32_t slot = ((t >> 2) ^ (t >> 14)) & 4095u;
++    uint64_t e = __atomic_load_n(&ccache[slot], __ATOMIC_RELAXED);
++    if (__builtin_expect((uint32_t)(e >> 32) == t && (uint32_t)e, 1)) { gfuncs[(uint32_t)e - 1].fn(c); return; }
+     int lo = 0, hi = ngfuncs - 1;
+     while (lo <= hi) {
+         int m = (lo + hi) / 2;
+-        if (gfuncs[m].addr == t) { gfuncs[m].fn(c); return; }
++        if (gfuncs[m].addr == t) {
++            __atomic_store_n(&ccache[slot], (uint64_t)t << 32 | (uint32_t)(m + 1), __ATOMIC_RELAXED);
++            gfuncs[m].fn(c); return;
++        }
+         if (gfuncs[m].addr < t) lo = m + 1; else hi = m - 1;
+     }
+     lo = 0; hi = ngstubs - 1;
+@@ -560,6 +570,16 @@ GJmp *gjmp_slot(uint32_t buf) {
+ static uint32_t heap_top = HEAP_BASE;
+ // The guest heap is one growing region [HEAP_BASE, 0xE0000000) = 3328 MB. heap_top is its high-water mark: the heap
+ // never shrinks, so this is "the most the game has ever needed", not what is in use right now.
++int rt_perf(void) { static int on = -1; if (on < 0) on = getenv("RT32_PERF") != NULL; return on; }
++double rt_hitch_ms(void) {
++    static double ms = -1;
++    if (ms < 0) { const char *e = getenv("RT32_HITCH_MS"); ms = e && atof(e) > 0 ? atof(e) : 50.0; }
++    return ms;
++}
++const char *rt_now(void) {
++    static _Thread_local char b[16]; time_t t = time(NULL); struct tm tm;
++    strftime(b, sizeof b, "%H:%M:%S", localtime_r(&t, &tm)); return b;
++}
+ uint32_t rt_heap_used_mb(void) { return (heap_top - HEAP_BASE) >> 20; }   // guest heap high-water mark, for the [mem] line (the guest has a 4 GB ceiling)
+ static uint32_t freelist[40];
+ // Header (16 bytes): word0 = size class (<= 20) or 0xFF for large; word1 = free-list link;
+@@ -591,6 +611,7 @@ uint32_t gmalloc(uint32_t n) {
+         for (uint32_t cur = large_free; cur; prev = (uint32_t *)(M + cur + 4), cur = rd32(cur + 4))
+             if (rd32(cur + 8) >= sz) { b = cur; *prev = rd32(cur + 4); break; }
+         if (!b) { b = bump(sz); wr32(b + 8, sz); }
++        else memset(M + b + 16, 0, rd32(b + 8) - 16);   // like macOS, large blocks come back zero-filled (Black Ops relies on it)
+         wr32(b, LARGE);
+     }
+     wr32(b + 12, BLK_ALLOC);
+diff --git a/mac32/runtime/rt.h b/mac32/runtime/rt.h
+index d20fd52..12a828e 100644
+--- a/mac32/runtime/rt.h
++++ b/mac32/runtime/rt.h
+@@ -54,6 +54,9 @@ void rt_mc_hit(uint32_t a, uint32_t n);
+ // write pointer) breaks with plain accesses. With RT_TSO=1 aligned guest loads are acquire and
+ // stores release (LDAPR/STLR), unaligned ones are bracketed with fences. Stack accesses (esp/ebp based,
+ // thread-private) use the plain rds*/wrs* accessors; the generator picks them. Same scheme as runtime/cpu.h.
++#ifndef RT_VOLATILE   // see rd*/wr* below; -DRT_VOLATILE=0 restores plain memcpy accesses
++#define RT_VOLATILE 1
++#endif
+ #ifndef RT_TSO   // off by default on mac32 (plain accesses, as before); a project turns it on with -DRT_TSO=1
+ #define RT_TSO 0
+ #endif
+@@ -108,6 +111,28 @@ static inline XMM rdx(uint32_t a) {
+ static inline void wrx(uint32_t a, XMM v) { MC(a, 16);
+     if (__builtin_expect(!(a & 7), 1)) { __atomic_store_n((uint64_t *)(M + a), v.q[0], RT_FP_ST); __atomic_store_n((uint64_t *)(M + a + 8), v.q[1], RT_FP_ST); return; }
+     __atomic_thread_fence(__ATOMIC_RELEASE); memcpy(M + a, &v, 16); }
++#elif RT_VOLATILE
++// Non-stack guest accesses are volatile (still plain LDR/STR, no barriers): the compiler may neither hoist a load
++// out of a loop nor drop or merge a store. Guest code polls shared flags in loops without calls; once registers
++// live in locals (recomp32.py REGCACHE) nothing else forces those loads to repeat, and such loops never end.
++typedef volatile uint8_t  rv_u8;
++typedef volatile uint16_t __attribute__((aligned(1))) rv_u16;
++typedef volatile uint32_t __attribute__((aligned(1))) rv_u32;
++typedef volatile uint64_t __attribute__((aligned(1))) rv_u64;
++static inline __attribute__((always_inline)) uint8_t  rd8 (uint32_t a) { return *(rv_u8 *)(M + a); }
++static inline __attribute__((always_inline)) uint16_t rd16(uint32_t a) { return *(rv_u16 *)(M + a); }
++static inline __attribute__((always_inline)) uint32_t rd32(uint32_t a) { return *(rv_u32 *)(M + a); }
++static inline __attribute__((always_inline)) uint64_t rd64(uint32_t a) { return *(rv_u64 *)(M + a); }
++static inline __attribute__((always_inline)) float    rdf (uint32_t a) { uint32_t u = rd32(a); float v; memcpy(&v, &u, 4); return v; }
++static inline __attribute__((always_inline)) double   rdd (uint32_t a) { uint64_t u = rd64(a); double v; memcpy(&v, &u, 8); return v; }
++static inline __attribute__((always_inline)) void wr8 (uint32_t a, uint8_t v)  { MC(a, 1); *(rv_u8 *)(M + a) = v; }
++static inline __attribute__((always_inline)) void wr16(uint32_t a, uint16_t v) { MC(a, 2); *(rv_u16 *)(M + a) = v; }
++static inline __attribute__((always_inline)) void wr32(uint32_t a, uint32_t v) { MC(a, 4); *(rv_u32 *)(M + a) = v; }
++static inline __attribute__((always_inline)) void wr64(uint32_t a, uint64_t v) { MC(a, 8); *(rv_u64 *)(M + a) = v; }
++static inline __attribute__((always_inline)) void wrf (uint32_t a, float v)    { uint32_t u; memcpy(&u, &v, 4); wr32(a, u); }
++static inline __attribute__((always_inline)) void wrd (uint32_t a, double v)   { uint64_t u; memcpy(&u, &v, 8); wr64(a, u); }
++static inline __attribute__((always_inline)) XMM  rdx (uint32_t a) { XMM v; v.q[0] = rd64(a); v.q[1] = rd64(a + 8); return v; }
++static inline __attribute__((always_inline)) void wrx (uint32_t a, XMM v) { wr64(a, v.q[0]); wr64(a + 8, v.q[1]); }
+ #else
+ static inline uint8_t  rd8 (uint32_t a) { return rds8(a); }
+ static inline uint16_t rd16(uint32_t a) { return rds16(a); }
+@@ -145,6 +170,9 @@ static inline void wr80(uint32_t a, double v) {   // double -> x87 80-bit extend
+ static inline void cpu_push(CPU *c, uint32_t v) { c->esp -= 4; wrs32(c->esp, v); }
+ static inline uint32_t cpu_pop(CPU *c) { uint32_t v = rds32(c->esp); c->esp += 4; return v; }
+ #define PUSH(v) cpu_push(c, (v))
++// register-cached functions (recomp32.py REGCACHE): push/pop on the function's local stack pointer r_esp
++#define LPUSH(v) do { uint32_t lv_ = (uint32_t)(v); r_esp -= 4; wrs32(r_esp, lv_); } while (0)
++#define LPOP() (r_esp += 4, rds32(r_esp - 4))
+ #define POP() cpu_pop(c)
+ 
+ // x87 (only what gcc emits for float returns/conversions)
+@@ -171,6 +199,11 @@ void bad_insn(CPU *c, uint32_t addr);
+ int32_t cvtt_i32(double v);
+ void cpu_cpuid(CPU *c);
+ const char *rt_func_name(uint32_t addr);
++// RT32_PERF=1: performance statistics in the log ([frame], [perf], [hitch], [glass], [mem], [shader], [slowcall]) and
++// the timing they need around every GL call. Off by default: a normal game log holds only start-up facts and errors.
++int rt_perf(void);
++double rt_hitch_ms(void);    // frames slower than this are logged as [hitch] with RT32_PERF (RT32_HITCH_MS, default 50)
++const char *rt_now(void);    // wall-clock time "HH:MM:SS" for log lines (per-thread buffer)
+ extern _Thread_local CPU *rt_cur;
+ 
+ // C++ exceptions: every translated function with landing pads registers itself on entry. The unwinder longjmps
+diff --git a/mac32/runtime/steam.c b/mac32/runtime/steam.c
+index 01846fd..8a1179d 100644
+--- a/mac32/runtime/steam.c
++++ b/mac32/runtime/steam.c
+@@ -110,6 +110,7 @@ static void vcall(CPU *c, uint32_t ctx) {
+         if (!lang) lang = gstrdup("english");
+         switch (slot) {
+         case 0: RET(1); return;         // BIsSubscribed
++        case 6: RET(1); return;         // BIsSubscribedApp(appid): the user's own copy (added for Black Ops)
+         case 4: RET(lang); return;      // GetCurrentGameLanguage
+         case 5: RET(lang); return;      // GetAvailableGameLanguages
+         }
+diff --git a/mac32/runtime/sys.c b/mac32/runtime/sys.c
+index 5d7f563..c5d05cc 100644
+--- a/mac32/runtime/sys.c
++++ b/mac32/runtime/sys.c
+@@ -312,6 +312,13 @@ static void dump_one(const char *tag, CPU *c) {
+     for (uint32_t f = c->ebp, k = 0; f > 0x1000 && f < 0xF0000000u && k < 14; f = rd32(f), k++)
+         fprintf(stderr, "            %s\n", rt_func_name(rd32(f + 4)));
+ }
++// one line: the guest function each guest thread last entered (stall.c, during a render-thread stall)
++void rt_guest_threads_line(char *buf, int n) {
++    int o = 0; buf[0] = 0;
++    if (rt_main_cpu) o += snprintf(buf + o, n - o, "main in %s", rt_func_name(rt_main_cpu->fn));
++    for (int i = 1; i < nthreads && i < 256 && o < n - 80; i++) if (threads[i].cpu)
++        o += snprintf(buf + o, n - o, " | %d (start %s) in %s", i + 1, rt_func_name(threads[i].start), rt_func_name(threads[i].cpu->fn));
++}
+ void rt_dump_threads(void) {
+     dump_one("main", rt_main_cpu);
+     for (int i = 1; i < nthreads && i < 256; i++) {
+diff --git a/mac32/tools/glgen.py b/mac32/tools/glgen.py
+index 6f44a2a..f40b69d 100644
+--- a/mac32/tools/glgen.py
++++ b/mac32/tools/glgen.py
+@@ -35,7 +35,6 @@ glCompressedTexImage2D v e i e i i i i p
+ glCreateProgram u
+ glCreateShader u e
+ glCullFace v e
+-glDeleteBuffers v i p
+ glDeleteFramebuffersEXT v i p
+ glDeleteProgram v u
+ glDeleteProgramsARB v i p
+@@ -120,7 +119,9 @@ glVertexPointer v i e i B
+ # glBlitFramebuffer and glBlitFramebufferEXT were removed from this table. They are hand-written in
+ # runtime/gl.c now, because copies to the window must be mapped from the game's resolution to the real window (and
+ # may be handed to MetalFX). Do not add them back here: the linker would report a duplicate symbol.
+-# The same goes for glValidateProgram (hand-written in gl.c: optional shader warm-up).
++# The same goes for glValidateProgram (hand-written in gl.c: optional shader warm-up) and glDeleteBuffers(ARB)
++# (hand-written: frees the buffer's guest-memory shadow), and glSetFenceAPPLE (hand-written: the GL thread notes
++# when it has set each fence, see glq.c).
+ ALIAS = """
+ glBindBufferBase glBindBufferBase v e u u
+ glBindSampler glBindSampler v u u
+@@ -145,7 +146,6 @@ glTexImage2DMultisample glTexImage2DMultisample v e i e i i u
+ glTexBuffer glTexBuffer v e e u
+ glActiveTextureARB glActiveTexture v e
+ glBindBufferARB glBindBuffer v e u
+-glDeleteBuffersARB glDeleteBuffers v i p
+ glGenBuffersARB glGenBuffers v i o
+ glDisableVertexAttribArrayARB glDisableVertexAttribArray v u
+ glEnableVertexAttribArrayARB glEnableVertexAttribArray v u
+@@ -224,10 +224,8 @@ glDeleteQueriesARB glDeleteQueries v i p
+ glGetQueryObjectuivARB glGetQueryObjectuiv v u e o
+ glGetCompressedTexImageARB glGetCompressedTexImage v e i o
+ glClampColorARB glClampColor v e e
+-glBufferParameteriAPPLE glBufferParameteriAPPLE v e e i
+ glGenFencesAPPLE glGenFencesAPPLE v i o
+ glDeleteFencesAPPLE glDeleteFencesAPPLE v i p
+-glSetFenceAPPLE glSetFenceAPPLE v u
+ glTestFenceAPPLE glTestFenceAPPLE u u
+ glFinishObjectAPPLE glFinishObjectAPPLE v e i
+ glBindBufferBaseEXT glBindBufferBase v e u u
+@@ -243,44 +241,86 @@ glMapBufferARB glUnmapBufferARB
+ """
+ 
+ 
++# GL thread (runtime/glq.c): byte size of the data behind each input pointer ("p") of a call that can be deferred.
++# A(k) is argument slot k. Calls with an input pointer not listed here (texture uploads, ...) run synchronously.
++PSIZE = {
++    "glDeleteFramebuffersEXT": "4*A(0)", "glDeleteProgramsARB": "4*A(0)", "glDeleteRenderbuffersEXT": "4*A(0)",
++    "glDeleteTextures": "4*A(0)", "glDeleteVertexArraysAPPLE": "4*A(0)", "glDeleteSamplers": "4*A(0)",
++    "glDeleteFramebuffers": "4*A(0)", "glDeleteRenderbuffers": "4*A(0)", "glDeleteVertexArrays": "4*A(0)",
++    "glDeleteQueriesARB": "4*A(0)", "glDeleteFencesAPPLE": "4*A(0)", "glDrawBuffers": "4*A(0)", "glDrawBuffersARB": "4*A(0)",
++    "glLightModelfv": "16", "glLightfv": "16", "glMaterialfv": "16", "glTexEnvfv": "16", "glTexParameterfv": "16",
++    "glTexParameteriv": "16", "glSamplerParameterfv": "16", "glClearBufferfv": "16", "glClearBufferiv": "16",
++    "glClipPlane": "32", "glLoadMatrixf": "64",
++    "glProgramEnvParameters4fvEXT": "16*A(2)",
++    "glUniform1fv": "4*A(1)", "glUniform1iv": "4*A(1)", "glUniform2fv": "8*A(1)", "glUniform2iv": "8*A(1)",
++    "glUniform3fv": "12*A(1)", "glUniform3iv": "12*A(1)", "glUniform4fv": "16*A(1)", "glUniform4iv": "16*A(1)",
++    "glUniformMatrix2fv": "16*A(1)", "glUniformMatrix3fv": "36*A(1)", "glUniformMatrix4fv": "64*A(1)",
++    "glVertexAttrib1fv": "4", "glVertexAttrib2fv": "8", "glVertexAttrib3fv": "12", "glVertexAttrib4fv": "16",
++    "glProgramStringARB": "A(2)", "glBindAttribLocation": "glq_strsize(A(2))", "glBindFragDataLocation": "glq_strsize(A(2))",
++}
++
++
++def emit(lines, name, host, ret, args):
++    slot, cargs, rargs, pslots = 0, [], [], []
++    for a in args:
++        if a in "eu": cargs.append("(GLuint)ARG(%d)" % slot); rargs.append("(GLuint)a[%d]" % slot); slot += 1
++        elif a == "i": cargs.append("(GLint)ARG(%d)" % slot); rargs.append("(GLint)a[%d]" % slot); slot += 1
++        elif a == "f": cargs.append("ARGF(%d)" % slot); rargs.append("glq_f(a[%d])" % slot); slot += 1
++        elif a == "d": cargs.append("ARGD(%d)" % slot); rargs.append("glq_d(a + %d)" % slot); slot += 2
++        elif a in "po": cargs.append("P(ARG(%d))" % slot); rargs.append("PAY(%d)" % len(pslots)); pslots.append((slot, a)); slot += 1
++        elif a == "B": cargs.append("gl_ptr_array(ARG(%d))" % slot); rargs.append("gl_ptr_array(a[%d])" % slot); slot += 1
++        elif a == "X": cargs.append("gl_ptr_element(ARG(%d))" % slot); rargs.append("gl_ptr_element(a[%d])" % slot); slot += 1
++        else: raise SystemExit("bad code " + a)
++    call = "%s(%s)" % (host, ", ".join(cargs))
++    body = call + ";" if ret == "v" else "c->eax = (uint32_t)%s;" % call
++    direct = 'gl_trace("%s"); gl_trace_args("%s", c, %d); gl_enter(c); %s gl_leave();' % (name, name, slot, body)
++    defer = ret == "v" and all(k == "p" for _, k in pslots) and (not pslots or (len(pslots) == 1 and name in PSIZE))
++    if not defer:
++        lines.append('void I__%s(CPU *c) { GLQ_SYNC(I__%s); %s }' % (name, name, direct))
++        return
++    lines.append('static void D__%s(CPU *c) { %s }' % (name, direct))
++    if pslots:
++        ps = pslots[0][0]
++        lines.append('static void R__%s(const uint32_t *a) { gl_trace("%s"); gl_enter(NULL); %s(%s); gl_leave(); }'
++                     % (name, name, host, ", ".join(rargs).replace("PAY(0)", "(a[%d] ? (const void *)(a + %d) : NULL)" % (ps, slot))))
++        size = PSIZE[name].replace("A(", "ARG(")
++        lines.append('void I__%s(CPU *c) { if (glq_role != GLQ_PRODUCER) { D__%s(c); return; } gl_trace_args("%s", c, %d);'
++                     ' uint32_t g = (uint32_t)ARG(%d); int32_t sz = g ? (int32_t)(%s) : 0;'
++                     ' if (sz < 0 || (uint32_t)sz > GLQ_MAX_PAYLOAD) { glq_call(D__%s, c); return; }'
++                     ' uint32_t *a = glq_begin(R__%s, %d * 4 + (uint32_t)sz); for (int k = 0; k < %d; k++) a[k] = (uint32_t)ARG(k);'
++                     ' if (sz) memcpy(a + %d, G2H(g), (size_t)sz); glq_commit(); }'
++                     % (name, name, name, slot, ps, size, name, name, slot, slot, slot))
++    else:
++        extra = ""
++        lines.append('static void R__%s(const uint32_t *a) { gl_trace("%s");%s gl_enter(NULL); %s(%s); gl_leave(); }'
++                     % (name, name, extra, host, ", ".join(rargs)))
++        fill = " ".join("a[%d] = (uint32_t)ARG(%d);" % (k, k) for k in range(slot))
++        hook = ""
++        if host == "glBindBuffer": hook = " glq_note_bind((uint32_t)ARG(0), (uint32_t)ARG(1));"
++        elif host in ("glBindVertexArray", "glBindVertexArrayAPPLE"): hook = " glq_note_vao();"
++        lines.append('void I__%s(CPU *c) { if (glq_role != GLQ_PRODUCER) { D__%s(c); return; } gl_trace_args("%s", c, %d);%s'
++                     ' uint32_t *a = glq_begin(R__%s, %d); %s glq_commit(); }' % (name, name, name, slot, hook, name, max(4 * slot, 4), fill))
++
++
+ def gen(out):
+     lines = ['// GENERATED by tools/glgen.py - do not edit', '#define GL_SILENCE_DEPRECATION',
+-             '#define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED', '#include "rt.h"', '#include <OpenGL/gl.h>', '#include <OpenGL/glext.h>', '#include <OpenGL/gl3.h>',
++             '#define GL_DO_NOT_WARN_IF_MULTI_GL_VERSION_HEADERS_INCLUDED', '#include "rt.h"', '#include "glq.h"', '#include <string.h>',
++             '#include <OpenGL/gl.h>', '#include <OpenGL/glext.h>', '#include <OpenGL/gl3.h>',
+              'void *gl_ptr_array(uint32_t g);', 'void *gl_ptr_element(uint32_t g);',
+-             'void gl_trace(const char *name);',
++             'void gl_trace(const char *name);', 'void gl_fence_log(const char *what, uint32_t id);',
+              'void gl_trace_args(const char *name, CPU *c, int nslots);', 'void gl_enter(CPU *c); void gl_leave(void);',
+-             '#define P(g) ((g) ? G2H(g) : NULL)', '']
++             '#define P(g) ((g) ? G2H(g) : NULL)',
++             'static inline float glq_f(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }',
++             'static inline double glq_d(const uint32_t *w) { double d; memcpy(&d, w, 8); return d; }',
++             'static inline int32_t glq_strsize(uint32_t g) { return g ? (int32_t)strlen((const char *)G2H(g)) + 1 : 0; }', '']
+     for line in SPEC.strip().splitlines():
+         if not line.strip(): continue
+         name, ret, *args = line.split()
+-        slot, cargs = 0, []
+-        for a in args:
+-            if a in "eu": cargs.append("(GLuint)ARG(%d)" % slot); slot += 1
+-            elif a == "i": cargs.append("(GLint)ARG(%d)" % slot); slot += 1
+-            elif a == "f": cargs.append("ARGF(%d)" % slot); slot += 1
+-            elif a == "d": cargs.append("ARGD(%d)" % slot); slot += 2
+-            elif a in "po": cargs.append("P(ARG(%d))" % slot); slot += 1
+-            elif a == "B": cargs.append("gl_ptr_array(ARG(%d))" % slot); slot += 1
+-            elif a == "X": cargs.append("gl_ptr_element(ARG(%d))" % slot); slot += 1
+-            else: raise SystemExit("bad code " + a)
+-        call = "%s(%s)" % (name, ", ".join(cargs))
+-        body = call + ";" if ret == "v" else "c->eax = (uint32_t)%s;" % call
+-        lines.append('void I__%s(CPU *c) { gl_trace("%s"); gl_trace_args("%s", c, %d); gl_enter(c); %s gl_leave(); }' % (name, name, name, slot, body))
++        emit(lines, name, name, ret, args)
+     for line in ALIAS.strip().splitlines():
+         if not line.strip(): continue
+         name, host, ret, *args = line.split()
+-        slot, cargs = 0, []
+-        for a in args:
+-            if a in "eu": cargs.append("(GLuint)ARG(%d)" % slot); slot += 1
+-            elif a == "i": cargs.append("(GLint)ARG(%d)" % slot); slot += 1
+-            elif a == "f": cargs.append("ARGF(%d)" % slot); slot += 1
+-            elif a in "po": cargs.append("P(ARG(%d))" % slot); slot += 1
+-            elif a == "B": cargs.append("gl_ptr_array(ARG(%d))" % slot); slot += 1
+-            elif a == "X": cargs.append("gl_ptr_element(ARG(%d))" % slot); slot += 1
+-            else: raise SystemExit("bad code " + a)
+-        call = "%s(%s)" % (host, ", ".join(cargs))
+-        body = call + ";" if ret == "v" else "c->eax = (uint32_t)%s;" % call
+-        lines.append('void I__%s(CPU *c) { gl_trace("%s"); gl_trace_args("%s", c, %d); gl_enter(c); %s gl_leave(); }' % (name, name, name, slot, body))
++        emit(lines, name, host, ret, args)
+     for name in " ".join(STUBS.split("\n")).split():
+         if name in ("glMapBufferARB", "glUnmapBufferARB"): continue
+         lines.append('void I__%s(CPU *c) { static int once; if (!once++) fprintf(stderr, "[gl] stub (not available in a core context, does nothing): %s\\n"); c->eax = 0; }' % (name, name))
+diff --git a/mac32/tools/macho.py b/mac32/tools/macho.py
+index 9dfe3e4..c35a218 100644
+--- a/mac32/tools/macho.py
++++ b/mac32/tools/macho.py
+@@ -33,6 +33,27 @@ class Image:
+             ra, info = struct.unpack_from("<iI", self.raw, ind.external_relocation_offset + 8 * k)
+             if ((info >> 25) & 3) == 2 and (info >> 27) & 1:
+                 self.extrel.append((ra & 0xFFFFFFFF, syms[info & 0xFFFFFF].name))
++        # LC_DYLD_INFO binds (newer linkers emit these instead of external relocations, e.g. Black Ops):
++        # data pointers outside the symbol-pointer sections, such as type_info vtable pointers in RTTI records,
++        # __cxa_pure_virtual in vtables and CFString isa fields. dyld writes symbol address + addend; the file
++        # holds the addend, so they become external relocations (slot += symbol address). Slots that already
++        # hold a different value are weak binds to definitions inside the binary itself: left as they are.
++        di = b.dyld_info if b.has_dyld_info else None
++        if di is not None:
++            psecs = [sec[n] for n in ("__nl_symbol_ptr", "__la_symbol_ptr") if n in sec]
++            seen = set(a for a, _ in self.extrel)
++            for bd in di.bindings:
++                a = bd.address
++                if a in seen or any(t.virtual_address <= a < t.virtual_address + t.size for t in psecs):
++                    continue
++                if not bd.has_symbol:
++                    continue
++                for t in b.sections:
++                    if t.virtual_address <= a < t.virtual_address + t.size and t.size >= 4:
++                        o = a - t.virtual_address
++                        if struct.unpack_from("<I", bytes(t.content[o:o + 4]))[0] == (bd.addend & 0xFFFFFFFF):
++                            self.extrel.append((a, bd.symbol.name)); seen.add(a)
++                        break
+         self.stubs = {}     # stub addr -> import name
+         s = sec["__symbol_stub"]
+         for k in range(s.size // s.reserved2):
+diff --git a/mac32/tools/recomp32.py b/mac32/tools/recomp32.py
+index c9afbe9..e2fc6f1 100644
+--- a/mac32/tools/recomp32.py
++++ b/mac32/tools/recomp32.py
+@@ -32,6 +32,55 @@ class Unsupported(Exception):
+     pass
+ 
+ 
++# ---- register caching (added for Black Ops) ----
++# The general registers live in the CPU struct (C.eax ...). Every guest memory store is a byte store through M, which
++# may alias that struct, so the compiler reloads registers after each store. With REGCACHE each function keeps the
++# registers it uses in locals: loaded at entry, written back before every call that hands over the CPU (other
++# translated functions, imports, HLE, indirect calls, setjmp emulation, cpuid) and before every return, and
++# reloaded after such calls. PUSH/POP work on the local stack pointer. RECOMP_REGCACHE=0 turns it off.
++REGCACHE = os.environ.get("RECOMP_REGCACHE", "1") != "0"
++RC_CALL = re.compile(r"\b(F_[0-9a-f]+|B_[0-9a-f]+|I__\w+|H_\w+|call_ind|bad_jump|bad_insn|gjmp_save|gjmp_restore|missing_func|cpu_cpuid)\(c[,)]")
++RC_REG = re.compile(r"\bC\.(eax|ecx|edx|ebx|esp|ebp|esi|edi)\b")
++RC_STATS = {"expr": 0}
++def regcache_body(lines):
++    """lines: the body lines of one generated function (without header and closing brace)."""
++    out = []
++    for ln in lines:
++        ln = RC_REG.sub(lambda m: "r_" + m.group(1), ln)
++        ln = re.sub(r"\bPUSH\(", "LPUSH(", ln); ln = re.sub(r"\bPOP\(\)", "LPOP()", ln)
++        out.append(ln)
++    used = [r for r in R32 if any(("r_" + r) in ln for ln in out)]
++    if any(re.search(r"\bLP(USH\(|OP\(\))", ln) for ln in out) and "esp" not in used: used.append("esp")
++    if not used: return None, lines
++    spill = " ".join("c->%s = r_%s;" % (r, r) for r in used)
++    load = " ".join("r_%s = c->%s;" % (r, r) for r in used)
++    res = []
++    for ln in out:
++        # wrap each CPU-taking call statement "NAME(c...);" as "{ spill NAME(c...); load }"
++        i, buf = 0, []
++        while True:
++            m = RC_CALL.search(ln, i)
++            if not m: buf.append(ln[i:]); break
++            st = m.start(); k = ln.index("(", st); depth = 0; j = k
++            while j < len(ln):
++                if ln[j] == "(": depth += 1
++                elif ln[j] == ")":
++                    depth -= 1
++                    if depth == 0: break
++                j += 1
++            end = j + 1
++            if end < len(ln) and ln[end] == ";":
++                # after a longjmp the locals are stale: gjmp_restore only reloads
++                pre = "" if m.group(1) == "gjmp_restore" else spill
++                buf.append(ln[i:st]); buf.append("{ %s %s; %s }" % (pre, ln[st:end], load)); i = end + 1
++            else:
++                RC_STATS["expr"] += 1; buf.append(ln[i:end]); i = end   # inside an expression: leave it (none expected)
++        ln = "".join(buf)
++        ln = re.sub(r"\breturn;", "{ %s return; }" % spill, ln)
++        res.append(ln)
++    decl = "    uint32_t %s;" % ", ".join("r_%s = c->%s" % (r, r) for r in used)
++    return decl, res
++
+ class FuncGen:
+     def __init__(self, tr, addr):
+         self.tr, self.img, self.addr = tr, tr.img, addr
+@@ -302,6 +351,9 @@ class FuncGen:
+             self.e(self.tail(ft, last.address))
+         for a in self.bad_decode:
+             self.tr.unsupported["<undecodable>"] = self.tr.unsupported.get("<undecodable>", 0) + 1
++        if REGCACHE:
++            decl, body = regcache_body(f[1:])
++            if decl: f[1:] = [decl] + body
+         f.append("}")
+         if lps:
+             f.append("void F_%x(CPU *c) { EHReg eh_r; eh_enter(c, &eh_r, 0x%xu); volatile uint32_t eh_lp = 0;"
+@@ -356,6 +408,10 @@ class FuncGen:
+               else "PUSH(%s);" % self.rd(ops[0])); return
+         if m == "pop":
+             e("{ uint32_t v = POP(); %s }" % self.wr(ops[0], "v")); return
++        if m in ("pushal", "pushad"):   # added for Black Ops (around cpuid)
++            e("{ uint32_t t_ = C.esp; PUSH(C.eax); PUSH(C.ecx); PUSH(C.edx); PUSH(C.ebx); PUSH(t_); PUSH(C.ebp); PUSH(C.esi); PUSH(C.edi); }"); return
++        if m in ("popal", "popad"):
++            e("C.edi = POP(); C.esi = POP(); C.ebp = POP(); (void)POP(); C.ebx = POP(); C.edx = POP(); C.ecx = POP(); C.eax = POP();"); return
+         if m == "leave":
+             e("C.esp = C.ebp; C.ebp = POP();"); return
+         if m == "ret":
+@@ -893,6 +949,65 @@ class FuncGen:
+         if m == "palignr" and isx(d):
+             n = ops[2].imm
+             e("{ XMM s = %s; uint8_t t[32], r[16]; memcpy(t, &s, 16); memcpy(t + 16, &%s, 16); for (int k = 0; k < 16; k++) r[k] = (k + %d) < 32 ? t[k + %d] : 0; memcpy(&%s, r, 16); }" % (src_x(ops[1]), self.xmm(d), n, n, self.xmm(d))); return True
++        # ---- added for Black Ops: MMX pack/unpack (the same ops above exist for xmm only), SSE2 double/qword ops,
++        # non-temporal stores and prefetch hints. vec() runs a byte-array body on a W-byte register (8 mm, 16 xmm):
++        # a = destination bytes, b = source bytes, r = result, then r is written to the destination.
++        def vec(body, W):
++            dst = mmr(d) if ism(d) else self.xmm(d)
++            s_ = ops[1]
++            if isx(s_): ld = "memcpy(b, &%s, 16);" % self.xmm(s_)
++            elif ism(s_): ld = "memcpy(b, &%s, 8);" % mmr(s_)
++            elif W == 16: ld = "{ XMM t_ = rdx(%s); memcpy(b, &t_, 16); }" % self.mem_addr(s_)
++            else: ld = "{ uint64_t t_ = rd64(%s); memcpy(b, &t_, 8); }" % self.mem_addr(s_)
++            e("{ uint8_t a[16] = {0}, b[16] = {0}, r[16] = {0}; memcpy(a, &%s, %d); %s %s memcpy(&%s, r, %d); }" % (dst, W, ld, body, dst, W))
++        W_ = (8 if ism(d) else 16) if ops else 16
++        if m in ("prefetcht1", "prefetcht2", "prefetchnta"):
++            e("/* prefetch */"); return True
++        if m == "movntq":
++            e("wr64(%s, %s);" % (self.mem_addr(d), mmr(ops[1]))); return True
++        if m in ("movntps", "movntdq", "movntpd"):
++            e("wrx(%s, %s);" % (self.mem_addr(d), self.xmm(ops[1]))); return True
++        if m == "punpcklbw" and ism(d):
++            vec("for (int k = 0; k < 4; k++) { r[2*k] = a[k]; r[2*k+1] = b[k]; }", 8); return True
++        if m in ("punpcklwd", "punpckhwd") and ism(d):
++            o = 2 if m == "punpckhwd" else 0
++            vec("{ uint16_t x[4], y[4], z[4]; memcpy(x, a, 8); memcpy(y, b, 8); for (int k = 0; k < 2; k++) { z[2*k] = x[k+%d]; z[2*k+1] = y[k+%d]; } memcpy(r, z, 8); }" % (o, o), 8); return True
++        if m == "packuswb" and ism(d):
++            vec("{ int16_t v[8]; memcpy(v, a, 8); memcpy(v + 4, b, 8); for (int k = 0; k < 8; k++) r[k] = v[k] < 0 ? 0 : v[k] > 255 ? 255 : (uint8_t)v[k]; }", 8); return True
++        if m == "pcmpgtw" and ism(d):
++            vec("{ int16_t x[4], y[4], z[4]; memcpy(x, a, 8); memcpy(y, b, 8); for (int k = 0; k < 4; k++) z[k] = (x[k] > y[k]) ? -1 : 0; memcpy(r, z, 8); }", 8); return True
++        if m == "psadbw":
++            vec("for (int g = 0; g < %d; g += 8) { uint16_t sum = 0; for (int k = 0; k < 8; k++) sum += (uint16_t)(a[g+k] > b[g+k] ? a[g+k] - b[g+k] : b[g+k] - a[g+k]); memcpy(r + g, &sum, 2); }" % W_, W_); return True
++        if m in ("punpcklqdq", "punpckhqdq") and isx(d):
++            o = 8 if m == "punpckhqdq" else 0
++            vec("memcpy(r, a + %d, 8); memcpy(r + 8, b + %d, 8);" % (o, o), 16); return True
++        if m == "pshuflw" and isx(d):
++            i8 = ops[2].imm
++            vec("{ uint16_t y[8], z[8]; memcpy(y, b, 16); z[0] = y[%d]; z[1] = y[%d]; z[2] = y[%d]; z[3] = y[%d]; for (int k = 4; k < 8; k++) z[k] = y[k]; memcpy(r, z, 16); }" % (i8 & 3, (i8 >> 2) & 3, (i8 >> 4) & 3, (i8 >> 6) & 3), 16); return True
++        if m == "pshufhw" and isx(d):
++            i8 = ops[2].imm
++            vec("{ uint16_t y[8], z[8]; memcpy(y, b, 16); for (int k = 0; k < 4; k++) z[k] = y[k]; z[4] = y[4+%d]; z[5] = y[4+%d]; z[6] = y[4+%d]; z[7] = y[4+%d]; memcpy(r, z, 16); }" % (i8 & 3, (i8 >> 2) & 3, (i8 >> 4) & 3, (i8 >> 6) & 3), 16); return True
++        if m in ("unpcklpd", "unpckhpd") and isx(d):
++            o = 8 if m == "unpckhpd" else 0
++            vec("memcpy(r, a + %d, 8); memcpy(r + 8, b + %d, 8);" % (o, o), 16); return True
++        if m == "shufpd" and isx(d):
++            i8 = ops[2].imm
++            vec("memcpy(r, a + %d, 8); memcpy(r + 8, b + %d, 8);" % (8 * (i8 & 1), 8 * ((i8 >> 1) & 1)), 16); return True
++        mpd = re.match(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)pd$", m)
++        if mpd and isx(d):
++            cond = {"eq": "x == y", "lt": "x < y", "le": "x <= y", "unord": "x != x || y != y",
++                    "neq": "!(x == y)", "nlt": "!(x < y)", "nle": "!(x <= y)", "ord": "x == x && y == y"}[mpd.group(1)]
++            vec("for (int k = 0; k < 2; k++) { double x, y; memcpy(&x, a + 8*k, 8); memcpy(&y, b + 8*k, 8); uint64_t q = (%s) ? ~0ull : 0; memcpy(r + 8*k, &q, 8); }" % cond, 16); return True
++        if m == "cvtps2pd" and isx(d):
++            src = self.xmm(ops[1]) + ".q[0]" if isx(ops[1]) else "rd64(%s)" % self.mem_addr(ops[1])
++            e("{ uint64_t q = %s; float f[2]; memcpy(f, &q, 8); %s.d[0] = (double)f[0]; %s.d[1] = (double)f[1]; }" % (src, self.xmm(d), self.xmm(d))); return True
++        if m == "cvtpd2ps" and isx(d):
++            e("{ XMM s = %s; XMM x = {0}; x.f[0] = (float)s.d[0]; x.f[1] = (float)s.d[1]; %s = x; }" % (src_x(ops[1]), self.xmm(d))); return True
++        if m == "pmuludq":
++            vec("for (int g = 0; g < %d; g += 8) { uint32_t x, y; memcpy(&x, a + g, 4); memcpy(&y, b + g, 4); uint64_t q = (uint64_t)x * y; memcpy(r + g, &q, 8); }" % W_, W_); return True
++        if m in ("paddq", "psubq"):
++            o = "+" if m == "paddq" else "-"
++            vec("for (int g = 0; g < %d; g += 8) { uint64_t x, y; memcpy(&x, a + g, 8); memcpy(&y, b + g, 8); x %s= y; memcpy(r + g, &x, 8); }" % (W_, o), W_); return True
+         # ---- end additions ----
+         if m in ("unpcklpd", "cvtps2pd", "cvtpd2ps"):
+             raise Unsupported(m)
+@@ -970,6 +1085,11 @@ class FuncGen:
+             e("{ double t = ST(0); ST(0) = ST(%d); ST(%d) = t; }" % (k, k)); return True
+         if m == "fchs": e("ST(0) = -ST(0);"); return True
+         if m == "fabs": e("ST(0) = fabs(ST(0));"); return True
++        # added for Black Ops: fsincos (ST(0) = cos, ST(1) = sin of the old ST(0)), fiadd, fnclex
++        if m == "fsincos": e("{ double t_ = ST(0); ST(0) = sin(t_); FPUSH(cos(t_)); }"); return True
++        if m == "fiadd" and ops and ops[0].type == X.X86_OP_MEM:
++            e("ST(0) += (double)(%s)%s;" % (ST[ops[0].size], self.rd(ops[0]))); return True
++        if m in ("fnclex", "fclex"): return True
+         fa = re.match(r"f(add|sub|subr|mul|div|divr)(p?)$", m)
+         if fa:
+             op, pop = fa.groups()
+@@ -1027,8 +1147,8 @@ class Translator:
+         bodies = [FuncGen(self, a).gen() for a in funcs]
+         # Stack accesses (esp/ebp based) are thread-private: route them to the plain accessors (rds*/wrs*);
+         # everything else uses the x86-ordered (TSO) accessors from rt.h.
+-        stack_re = re.compile(r'\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint32_t\)\(C\.e(sp|bp)\b')
+-        bodies = [stack_re.sub(r'\1s\2((uint32_t)(C.e\3', b) for b in bodies]
++        stack_re = re.compile(r'\b(rd|wr)(8|16|32|64|f|d|x)\(\(uint32_t\)\((C\.|r_)e(sp|bp)\b')
++        bodies = [stack_re.sub(r'\1s\2((uint32_t)(\3e\4', b) for b in bodies]
+         hdr = '#include "rt.h"\n#include "funcs.h"\n#pragma clang diagnostic ignored "-Wunused-label"\n'
+         for k in range(0, len(bodies), per_file):
+             with open(os.path.join(outdir, "code_%03d.c" % (k // per_file)), "w") as f:
+@@ -1105,6 +1225,7 @@ class Translator:
+         print("C++ EH: %d functions with landing pads wrapped, %d FDEs with landing pads not matching a function start, %d landing pads outside their function"
+               % (self.eh_funcs, miss, self.eh_lost))
+         print("functions: %d  imports used: %d" % (len(funcs), len(self.imports)))
++        if REGCACHE: print("register caching on (RECOMP_REGCACHE=0 turns it off); calls left inside expressions:", RC_STATS["expr"])
+         if self.unsupported:
+             print("UNSUPPORTED:", self.unsupported)
+ 
+diff --git a/mac32/runtime/glq.c b/mac32/runtime/glq.c
+new file mode 100644
+index 0000000..fa289fa
+--- /dev/null
++++ b/mac32/runtime/glq.c
+@@ -0,0 +1,329 @@
++// glq.c - a GL thread of its own (RT32_GLTHREAD)
++//
++// Why: in heavy scenes the game's render thread is the bottleneck. It spends about half of each frame inside
++// Apple's OpenGL driver (Black Ops, cuba-3 at 2560x1440: 22 ms per frame, ~10 ms of it in ~26 000 GL calls, while
++// the GPU is busy only 37 % of the time). Apple's own multithreaded GL engine (kCGLCEMPEngine) has no effect on
++// Apple Silicon, so this does the same job here: the render thread only writes each GL call into a ring buffer,
++// and a second thread, which owns the GL context, makes the real calls.
++//
++// Which calls wait:
++//   deferred  calls without a result. Arguments are copied, and so is the data behind input pointers whose size
++//             is known (uniform values, matrices, name lists). The render thread does not wait. 99 % of all calls,
++//             every draw among them.
++//   sync      calls that return something (glGen*, glGet*, glMapBuffer, glCheckFramebufferStatus, ...), texture
++//             uploads, and the frame's present: the call runs on the GL thread once everything queued before it has
++//             run, and the render thread waits for it. Order and results are exactly as before.
++// Hand-written wrappers that only take numbers (glViewport, glScissor, glBlitFramebuffer, glUnmapBuffer, buffer
++// flushes and parameters) are deferred whole: the GL thread runs the unchanged wrapper on a copy of the arguments.
++//
++// RT32_GLTHREAD=1 on, 0 off (default: rt32_game.gl_thread)
++// itself (checks the recording without any threading).
++#include "rt.h"
++#include "game32.h"
++#include <OpenGL/OpenGL.h>
++#include <pthread.h>
++#include <sched.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include "glq.h"
++uint32_t gmalloc(uint32_t n);
++
++_Thread_local int glq_role;    // GLQ_PRODUCER on the render thread once the GL thread runs, GLQ_WORKER on the GL thread
++static int glq_mode = -1;      // 0 off, 1 GL thread
++volatile int glq_running;
++
++#define RING (64u << 20)       // bytes; one frame of Black Ops records ~1.5 MB
++#define ALIGN 16u
++typedef struct { glq_fn fn; uint32_t len; uint32_t pad; } Hdr;   // len: whole record, header included
++static uint8_t *ring;
++static _Atomic uint64_t wpos_pub, rpos_pub;
++static uint64_t wpos;          // producer's own copy
++static uint32_t pend_len;
++static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
++static _Atomic int worker_sleeping;
++static pthread_t producer_thread;
++static mach_port_t producer_port;
++static CPU fake;               // the GL thread's CPU for deferred hand-written wrappers
++static uint32_t fake_stack;    // guest memory: return address + up to 15 argument words
++
++// statistics (read at each present, on the GL thread)
++volatile uint64_t glq_syncs, glq_sync_ticks, glq_records, glq_full_ticks, glq_bytes;
++
++int glq_enabled(void) {
++    if (glq_mode < 0) {
++        const char *e = getenv("RT32_GLTHREAD");   // unset: the game's setting (rt32_game.gl_thread)
++        glq_mode = !e ? (rt32_game.gl_thread ? 1 : 0) : atoi(e) ? 1 : 0;
++    }
++    return glq_mode;
++}
++
++static inline void cpu_relax(void) { __asm__ volatile("yield"); }
++
++static void wait_space(uint32_t need) {
++    if (wpos + need - atomic_load_explicit(&rpos_pub, memory_order_acquire) <= RING) return;
++    uint64_t t0 = mach_absolute_time();
++    for (int spin = 0; wpos + need - atomic_load_explicit(&rpos_pub, memory_order_acquire) > RING; spin++) {
++        if (spin < 2000) cpu_relax(); else sched_yield();
++    }
++    glq_full_ticks += mach_absolute_time() - t0;
++}
++
++uint32_t *glq_begin(glq_fn fn, uint32_t nbytes) {
++    uint32_t len = (uint32_t)((sizeof(Hdr) + nbytes + ALIGN - 1) & ~(ALIGN - 1));
++    uint64_t off = wpos % RING;
++    if (off + len > RING) {    // no room before the end: a skip record, then start over at the beginning
++        uint32_t rest = (uint32_t)(RING - off);
++        wait_space(rest);
++        Hdr *h = (Hdr *)(ring + off); h->fn = NULL; h->len = rest;
++        wpos += rest; off = 0;
++    }
++    wait_space(len);
++    Hdr *h = (Hdr *)(ring + off); h->fn = fn; h->len = len;
++    pend_len = len;
++    return (uint32_t *)(h + 1);
++}
++
++void glq_commit(void) {
++    wpos += pend_len; glq_records++; glq_bytes += pend_len;
++    atomic_store_explicit(&wpos_pub, wpos, memory_order_seq_cst);
++    if (atomic_load_explicit(&worker_sleeping, memory_order_seq_cst)) {
++        pthread_mutex_lock(&mu); pthread_cond_signal(&cv); pthread_mutex_unlock(&mu);
++    }
++}
++
++// ---- APPLE fences ----
++// Black Ops ends every frame with glFinishFenceAPPLE on the fence it set at the end of the frame before, then sets a
++// new one: the CPU stays at most one frame ahead of the GPU. Run as a plain synchronous call, that also made the
++// render thread wait until the GL thread had worked through the whole current frame. Now, when the GL thread has
++// already set that fence, the render thread only waits for the fence itself: the GL thread tests it between records
++// (and simply waits on it when it has nothing else to do). The guarantee the game relies on is unchanged: when the
++// call returns, the GPU has finished everything before the fence.
++#define NFENCE 4096
++static uint32_t fence_rec_seq[NFENCE];            // render thread: sequence number of the last glSetFenceAPPLE recorded
++static _Atomic uint32_t fence_exec_seq[NFENCE];   // GL thread: ... of the last one actually made
++static uint32_t fence_seq;
++static _Atomic(struct FenceReq *) fence_req;
++typedef struct FenceReq { uint32_t id; _Atomic int done; } FenceReq;
++extern void gl_ctx_lock(void); extern void gl_ctx_unlock(void);
++extern void glq_fence_set_host(uint32_t id); extern int glq_fence_test_host(uint32_t id); extern void glq_fence_finish_host(uint32_t id);
++static void fence_poll(int idle) {
++    FenceReq *q = atomic_load_explicit(&fence_req, memory_order_acquire);
++    if (!q) return;
++    if (idle) glq_fence_finish_host(q->id);
++    else {
++        if (!glq_fence_test_host(q->id)) return;   // tested every 32 records (run_records)
++    }
++    atomic_store_explicit(&fence_req, NULL, memory_order_relaxed);
++    atomic_store_explicit(&q->done, 1, memory_order_release);
++}
++volatile uint64_t glq_fence_fast, glq_fence_slow;
++static void R_fence_set(const uint32_t *a) {
++    glq_fence_set_host(a[0]);
++    atomic_store_explicit(&fence_exec_seq[a[0] % NFENCE], a[1], memory_order_release);
++}
++// render thread: record glSetFenceAPPLE
++void glq_fence_set(uint32_t id) {
++    uint32_t *a = glq_begin(R_fence_set, 8); a[0] = id; a[1] = ++fence_seq; fence_rec_seq[id % NFENCE] = fence_seq;
++    glq_commit();
++}
++// render thread: glFinishFenceAPPLE. Returns 0 if the fence is not set on the GL thread yet (the caller then makes a
++// plain synchronous call).
++int glq_fence_finish(uint32_t id) {
++    if (id >= NFENCE || glq_mode != 1) return 0;
++    uint32_t want = fence_rec_seq[id];
++    if (!want || atomic_load_explicit(&fence_exec_seq[id], memory_order_acquire) != want) { glq_fence_slow++; return 0; }
++    FenceReq q = { id, 0 };
++    uint64_t t0 = mach_absolute_time();
++    atomic_store_explicit(&fence_req, &q, memory_order_release);
++    if (atomic_load_explicit(&worker_sleeping, memory_order_seq_cst)) { pthread_mutex_lock(&mu); pthread_cond_signal(&cv); pthread_mutex_unlock(&mu); }
++    for (int spin = 0; !atomic_load_explicit(&q.done, memory_order_acquire); spin++) { if (spin < 20000) cpu_relax(); else sched_yield(); }
++    glq_sync_ticks += mach_absolute_time() - t0; glq_fence_fast++;
++    return 1;
++}
++
++// run every record in [r, w); returns the new read position
++static uint64_t run_records(uint64_t r, uint64_t w) {
++    unsigned k = 0;
++    while (r != w) {
++        Hdr *h = (Hdr *)(ring + r % RING);
++        if (h->fn) h->fn((const uint32_t *)(h + 1));
++        r += h->len;
++        atomic_store_explicit(&rpos_pub, r, memory_order_release);
++        if ((++k & 31) == 0) fence_poll(0);
++    }
++    fence_poll(0);
++    return r;
++}
++
++static void *worker(void *arg) {
++    (void)arg;
++    pthread_setname_np("rt32 GL thread");
++    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    glq_role = GLQ_WORKER;
++    extern void host_note_gl_bind(void); extern void *host_cgl_context(void);
++    host_note_gl_bind();
++    CGLError e = CGLSetCurrentContext((CGLContextObj)host_cgl_context());
++    fprintf(stderr, "[glq] GL thread running, context bound (%d)\n", (int)e);
++    uint64_t r = 0;
++    for (;;) {
++        uint64_t w = atomic_load_explicit(&wpos_pub, memory_order_acquire);
++        if (r == w) {
++            // idle: spin a little (the render thread usually sends the next call within microseconds), then sleep
++            uint64_t t0 = mach_absolute_time();
++            int spin = 0;
++            while ((w = atomic_load_explicit(&wpos_pub, memory_order_acquire)) == r) {
++                if (atomic_load_explicit(&fence_req, memory_order_relaxed)) {
++                    fence_poll(1); t0 = mach_absolute_time(); spin = 0; continue;
++                }
++                if (++spin < 4000) { cpu_relax(); continue; }
++                if (mach_absolute_time() - t0 < 24 * 200) { spin = 0; sched_yield(); continue; }   // ~200 us at 24 MHz
++                pthread_mutex_lock(&mu);
++                atomic_store_explicit(&worker_sleeping, 1, memory_order_seq_cst);
++                while ((w = atomic_load_explicit(&wpos_pub, memory_order_seq_cst)) == r && !atomic_load(&fence_req)) pthread_cond_wait(&cv, &mu);
++                atomic_store_explicit(&worker_sleeping, 0, memory_order_seq_cst);
++                pthread_mutex_unlock(&mu);
++                break;
++            }
++        }
++        r = run_records(r, w);
++    }
++    return NULL;
++}
++
++// Called where the game makes its GL context current on a thread. Returns 1 if the GL thread took over (the
++// caller must then not bind the context itself), 0 to bind as before.
++int glq_bind(int bind) {
++    if (!glq_enabled() || pthread_main_np()) return 0;
++    if (glq_running) {
++        if (pthread_self() != producer_thread) {
++            static int warned; if (!warned++) fprintf(stderr, "[glq] WARNING: a second thread binds the GL context; it keeps using GL directly\n");
++            return 0;
++        }
++        return 1;   // binding or unbinding on the render thread: the GL thread keeps the context
++    }
++    if (!bind) return 0;
++    ring = malloc(RING);
++    fake_stack = gmalloc(64);
++    fake.esp = fake_stack;
++    producer_thread = pthread_self(); producer_port = mach_thread_self();
++    pthread_t t; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);
++    pthread_create(&t, &at, worker, NULL);
++    extern void stall_note_gl_thread(pthread_t t); stall_note_gl_thread(t);   // RT32_STALL_MS samples it too
++    glq_running = 1;
++    glq_role = GLQ_PRODUCER;
++    fprintf(stderr, "[glq] GL thread on: the render thread records GL calls, a GL thread of its own makes them\n");
++    return 1;
++}
++
++// ---- synchronous calls ----
++typedef struct { void (*f)(CPU *); void (*f0)(void); CPU *c; _Atomic int done; } Sync;
++static void R_sync(const uint32_t *a) {
++    Sync *s; memcpy(&s, a, sizeof s);
++    if (s->f) s->f(s->c); else s->f0();
++    atomic_store_explicit(&s->done, 1, memory_order_release);
++}
++static void sync_run(Sync *s) {
++    uint32_t *a = glq_begin(R_sync, sizeof s); memcpy(a, &s, sizeof s); glq_commit();
++    uint64_t t0 = mach_absolute_time();
++    for (int spin = 0; !atomic_load_explicit(&s->done, memory_order_acquire); spin++) {
++        if (spin < 20000) cpu_relax(); else sched_yield();
++    }
++    glq_sync_ticks += mach_absolute_time() - t0; glq_syncs++;
++}
++static volatile uint64_t glq_map_bad;
++void glq_call(void (*f)(CPU *), CPU *c) { Sync s = { f, NULL, c, 0 }; sync_run(&s); }
++void glq_call0(void (*f)(void)) { Sync s = { NULL, f, NULL, 0 }; sync_run(&s); }
++// wait until the GL thread has run everything queued so far
++static void nop(void) {}
++void glq_finish(void) { if (glq_role == GLQ_PRODUCER) glq_call0(nop); }
++
++// ---- deferred hand-written wrappers: the GL thread runs them on a copy of their argument words ----
++static void R_cpu(const uint32_t *a) {
++    void (*f)(CPU *); memcpy(&f, a, sizeof f);
++    uint32_t n = a[2];
++    wr32(fake_stack, 0);
++    for (uint32_t i = 0; i < n; i++) wr32(fake_stack + 4 + 4 * i, a[3 + i]);
++    fake.esp = fake_stack;
++    f(&fake);
++}
++void glq_defer_cpu(void (*f)(CPU *), CPU *c, int nargs) {
++    uint32_t *a = glq_begin(R_cpu, (uint32_t)(12 + 4 * nargs));
++    memcpy(a, &f, sizeof f); a[2] = (uint32_t)nargs;
++    for (int i = 0; i < nargs; i++) a[3 + i] = (uint32_t)ARG(i);
++    glq_commit();
++}
++
++// CPU time of the render thread in ms (the frame probe runs on the GL thread now)
++double glq_producer_cpu_ms(void) {
++    if (!producer_port) return 0;
++    thread_basic_info_data_t bi; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
++    if (thread_info(producer_port, THREAD_BASIC_INFO, (thread_info_t)&bi, &n) != KERN_SUCCESS) return 0;
++    return (bi.user_time.seconds + bi.system_time.seconds) * 1e3 + (bi.user_time.microseconds + bi.system_time.microseconds) / 1e3;
++}
++
++// the frame's present runs on the GL thread, after everything the frame queued
++// Deferred: the render thread goes on with the next frame while the GL thread presents this one (the game's fence
++// keeps it at most one frame ahead).
++static void R_present(const uint32_t *a) { (void)a; extern void host_present(void); host_present(); }
++
++void glq_present(void) {
++    extern void host_present(void); extern void stall_note_frame(void);
++    stall_note_frame();   // RT32_STALL_MS (stall.c)
++    if (glq_role != GLQ_PRODUCER) { host_present(); return; }
++    glq_begin(R_present, 4); glq_commit();
++}
++
++// ---- deferred glMapBuffer for buffers aliased into driver memory (gl.c alias_map) ----
++// The render thread follows the array/element buffer bindings and remembers, per buffer, the guest address its
++// alias had at the last synchronous map. While nothing re-specifies the buffer the address stays the same (the log
++// shows remaps only after glBufferData), so a later map hands out that address at once and the GL thread makes the
++// real map afterwards, checking it got the same address. glBufferData/glBufferSubData/glDeleteBuffers and vertex
++// array changes forget everything, and the next map of each buffer waits again.
++#define GL_ARRAY_BUFFER_ 0x8892
++#define GL_ELEMENT_ARRAY_BUFFER_ 0x8893
++static uint32_t bound_array = ~0u, bound_element = ~0u;
++static struct { uint32_t buf, g; int32_t size; } amap[16];
++void glq_note_bind(uint32_t target, uint32_t buf) {
++    if (target == GL_ARRAY_BUFFER_) bound_array = buf; else if (target == GL_ELEMENT_ARRAY_BUFFER_) bound_element = buf;
++}
++void glq_note_vao(void) { bound_element = ~0u; }
++void glq_alias_forget_all(void) { if (glq_role == GLQ_PRODUCER) memset(amap, 0, sizeof amap); }
++// GL thread, inside a synchronous map that took the alias path: remember the address for the render thread
++static int in_deferred_map;
++void glq_alias_note(uint32_t buf, int32_t size, uint32_t g) {
++    if (!glq_running || in_deferred_map) return;   // only synchronous maps teach addresses
++    for (int i = 0; i < 16; i++) if (amap[i].buf == buf || !amap[i].buf) { amap[i].buf = buf; amap[i].size = size; amap[i].g = g; return; }
++}
++static uint32_t alias_guess(uint32_t target) {
++    uint32_t buf = target == GL_ARRAY_BUFFER_ ? bound_array : target == GL_ELEMENT_ARRAY_BUFFER_ ? bound_element : ~0u;
++    if (!buf || buf == ~0u) return 0;
++    for (int i = 0; i < 16; i++) if (amap[i].buf == buf) return amap[i].g;
++    return 0;
++}
++static void R_map(const uint32_t *a) {
++    void (*f)(CPU *); memcpy(&f, a, sizeof f);
++    wr32(fake_stack, 0); wr32(fake_stack + 4, a[2]); wr32(fake_stack + 8, a[3]);
++    fake.esp = fake_stack; fake.eax = 0;
++    extern uint64_t gl_alias_remap_count(void);
++    uint64_t r0 = gl_alias_remap_count();
++    in_deferred_map = 1; f(&fake); in_deferred_map = 0;
++    if (fake.eax != a[4] || gl_alias_remap_count() != r0) {   // a remap puts new storage behind the same address
++        glq_map_bad++;
++        if (glq_map_bad <= 20) fprintf(stderr, "[glq] ERROR: deferred glMapBuffer got 0x%x, the game was given 0x%x (data written there is lost)\n", fake.eax, a[4]);
++    }
++}
++// render thread: returns the address to give the game, 0 if the map has to wait
++uint32_t glq_map_try(void (*f)(CPU *), CPU *c) {
++    uint32_t target = (uint32_t)ARG(0), access = (uint32_t)ARG(1);
++    if (access != 0x88B9 /* GL_WRITE_ONLY */) return 0;
++    uint32_t g = alias_guess(target); if (!g) return 0;
++    uint32_t *a = glq_begin(R_map, 20);
++    memcpy(a, &f, sizeof f); a[2] = target; a[3] = access; a[4] = g;
++    glq_commit();
++    return g;
++}
+diff --git a/mac32/runtime/glq.h b/mac32/runtime/glq.h
+new file mode 100644
+index 0000000..d2e6729
+--- /dev/null
++++ b/mac32/runtime/glq.h
+@@ -0,0 +1,33 @@
++// glq.h - the GL thread (see glq.c)
++#pragma once
++#include <stdint.h>
++struct CPU;
++typedef void (*glq_fn)(const uint32_t *args);
++enum { GLQ_PRODUCER = 1, GLQ_WORKER = 2 };
++extern _Thread_local int glq_role;
++extern volatile int glq_running;
++#define GLQ_MAX_PAYLOAD (1u << 20)   // larger input data makes the call synchronous instead
++int glq_enabled(void);
++int glq_bind(int bind);
++uint32_t *glq_begin(glq_fn fn, uint32_t nbytes);
++void glq_commit(void);
++void glq_call(void (*f)(struct CPU *), struct CPU *c);
++void glq_call0(void (*f)(void));
++void glq_finish(void);
++void glq_defer_cpu(void (*f)(struct CPU *), struct CPU *c, int nargs);
++double glq_producer_cpu_ms(void);
++void glq_present(void);
++void glq_note_bind(uint32_t target, uint32_t buf);
++void glq_note_vao(void);
++void glq_alias_forget_all(void);
++void glq_alias_note(uint32_t buf, int32_t size, uint32_t g);
++uint32_t glq_map_try(void (*f)(struct CPU *), struct CPU *c);
++void glq_fence_set(uint32_t id);
++int glq_fence_finish(uint32_t id);
++extern volatile uint64_t glq_fence_fast, glq_fence_slow;
++extern volatile uint64_t glq_syncs, glq_sync_ticks, glq_records, glq_full_ticks, glq_bytes;
++// first statement of a wrapper that must run on the GL thread and wait for it
++#define GLQ_SYNC(self) do { if (__builtin_expect(glq_role == GLQ_PRODUCER, 0)) { glq_call(self, c); return; } } while (0)
++// first statement of a hand-written wrapper that takes only number arguments and returns nothing the game uses:
++// the GL thread runs it later on a copy of its first n argument words; ret is what the game gets back meanwhile
++#define GLQ_DEFER(self, n, ret) do { if (__builtin_expect(glq_role == GLQ_PRODUCER, 0)) { glq_defer_cpu(self, c, n); c->eax = (uint32_t)(ret); return; } } while (0)
+diff --git a/mac32/runtime/stall.c b/mac32/runtime/stall.c
+new file mode 100644
+index 0000000..afb371d
+--- /dev/null
++++ b/mac32/runtime/stall.c
+@@ -0,0 +1,166 @@
++// stall.c - RT32_STALL_MS=n: a stall reporter for the game's render thread.
++// When the thread that presents frames goes n ms without handing over the next one, a watchdog thread samples its
++// native call stack every 2 ms (translated guest functions show up as F_<guest address>) until the frame comes, then
++// logs where the thread was (with the wall-clock time): the functions most often on the stack and one typical stack.
++// The app's main thread (it runs the game's own main loop, game32_frame, from the run loop) is sampled the same way:
++// when the render thread only sleeps waiting for work, the cause is there. So is the GL thread (glq.c), where the
++// driver's own work shows when the render thread waits for it in glq_call. Built to find the rare in-game stutters
++// (docs/ENGINE.md). Costs nothing until a frame is late. Players switch it on
++// with RT32_STALL_MS=<ms> in debug.txt (host.m).
++#include <dlfcn.h>
++#include <mach/mach.h>
++#include <mach/mach_time.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#define MAXS 2000    // samples per stall (4 s at 2 ms)
++#define DEPTH 64     // frames per sample
++static int stall_ms = -1;
++typedef struct {
++    const char *label;
++    mach_port_t port;
++    uintptr_t stack_lo, stack_hi;
++    uintptr_t smp[MAXS][DEPTH];
++    int sdepth[MAXS], ns;
++} Target;
++static Target rt_t = { .label = "render thread" }, main_t = { .label = "main thread" }, gl_t = { .label = "GL thread" };
++static pthread_t rthread;
++static volatile uint32_t frames;
++static volatile uint64_t frame_t;
++static double tick_ms;
++static int reports;
++static char others[2048];   // where the other guest threads were, at the first sample
++
++// the thread is suspended while its frame-pointer chain is copied (no locks, no allocation in between)
++static int sample(Target *t) {
++    if (!t->port || t->ns >= MAXS) return 0;
++    int i = t->ns;
++    uintptr_t (*smp)[DEPTH] = t->smp, stack_lo = t->stack_lo, stack_hi = t->stack_hi;
++    if (thread_suspend(t->port) != KERN_SUCCESS) return 0;
++    arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT; int n = 0;
++    if (thread_get_state(t->port, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) == KERN_SUCCESS) {
++        uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
++        smp[i][n++] = (uintptr_t)arm_thread_state64_get_pc(st);
++        smp[i][n++] = (uintptr_t)arm_thread_state64_get_lr(st);
++        while (n < DEPTH && fp >= stack_lo && fp + 16 <= stack_hi && !(fp & 7)) {
++            uintptr_t nfp = ((uintptr_t *)fp)[0], ret = ((uintptr_t *)fp)[1];
++            if (ret) smp[i][n++] = ret;
++            if (nfp <= fp) break;
++            fp = nfp;
++        }
++    }
++    thread_resume(t->port);
++    t->sdepth[i] = n;
++    if (n) t->ns++;
++    return n;
++}
++
++typedef struct { uintptr_t sym; const char *name; int incl, self; } Sym;
++static Sym syms[4096];
++static int nsyms;
++static Sym *sym_of(uintptr_t pc) {
++    Dl_info di; if (!dladdr((void *)(pc - 1), &di) || !di.dli_saddr) return NULL;
++    uintptr_t s = (uintptr_t)di.dli_saddr;
++    for (int i = 0; i < nsyms; i++) if (syms[i].sym == s) return &syms[i];
++    if (nsyms == 4096) return NULL;
++    syms[nsyms] = (Sym){ s, di.dli_sname ? di.dli_sname : "?", 0, 0 };
++    return &syms[nsyms++];
++}
++static int skip(const char *n) {   // frames every stack has
++    return !strcmp(n, "thread_start") || !strcmp(n, "_pthread_start") || !strcmp(n, "guest_call") || !strcmp(n, "call_ind")
++        || !strncmp(n, "task_main", 9) || !strcmp(n, "thread_trampoline");
++}
++static int by_incl(const void *a, const void *b) { return ((const Sym *)b)->incl - ((const Sym *)a)->incl; }
++static int by_self(const void *a, const void *b) { return ((const Sym *)b)->self - ((const Sym *)a)->self; }
++
++// the functions most often running / on the stack of one sampled thread, and its stack at mid-stall
++static void report_thread(Target *t) {
++    int ns = t->ns;
++    if (!ns) { fprintf(stderr, "[stall]   %s: no stack samples\n", t->label); return; }
++    nsyms = 0;
++    for (int i = 0; i < ns; i++) {
++        Sym *seen[DEPTH]; int nseen = 0;
++        for (int k = 0; k < t->sdepth[i]; k++) {
++            Sym *s = sym_of(t->smp[i][k]); if (!s) continue;
++            if (k == 0) s->self++;
++            int dup = 0; for (int j = 0; j < nseen; j++) if (seen[j] == s) dup = 1;
++            if (!dup) { s->incl++; seen[nseen++] = s; }
++        }
++    }
++    qsort(syms, (size_t)nsyms, sizeof *syms, by_self);
++    fprintf(stderr, "[stall]   %s running in:", t->label);
++    for (int i = 0, k = 0; i < nsyms && k < 6; i++) if (syms[i].self) { fprintf(stderr, " %s %.0f%%", syms[i].name, 100.0 * syms[i].self / ns); k++; }
++    fprintf(stderr, "\n[stall]   %s on the stack:", t->label);
++    qsort(syms, (size_t)nsyms, sizeof *syms, by_incl);
++    for (int i = 0, k = 0; i < nsyms && k < 16; i++) if (!skip(syms[i].name)) { fprintf(stderr, " %s %.0f%%", syms[i].name, 100.0 * syms[i].incl / ns); k++; }
++    // one typical stack: the sample in the middle of the stall, leaf first
++    fprintf(stderr, "\n[stall]   %s stack at mid-stall:", t->label);
++    int m = ns / 2;
++    for (int k = 0, p = 0; k < t->sdepth[m] && p < 28; k++) {
++        Dl_info di; if (!dladdr((void *)(t->smp[m][k] - 1), &di) || !di.dli_sname || skip(di.dli_sname)) continue;
++        fprintf(stderr, "%s%s", p++ ? " <- " : " ", di.dli_sname);
++    }
++    fprintf(stderr, "\n");
++}
++
++static void report(double ms, uint32_t at) {
++    extern volatile int host_present_count;
++    extern const char *rt_now(void);
++    fprintf(stderr, "[stall] %s render thread handed over no frame for %.0f ms after frame %u (present #%d), %d stack samples\n",
++            rt_now(), ms, at, host_present_count, rt_t.ns);
++    report_thread(&rt_t);
++    report_thread(&main_t);
++    if (gl_t.port) report_thread(&gl_t);
++    fprintf(stderr, "[stall]   guest threads (last function entered): %s\n", others);
++}
++
++static void *watchdog(void *arg) {
++    (void)arg;
++    pthread_setname_np("rt32 stall watchdog");
++    mach_timebase_info_data_t tb; mach_timebase_info(&tb); tick_ms = (double)tb.numer / tb.denom / 1e6;
++    uint64_t limit = (uint64_t)(stall_ms / tick_ms);
++    for (;;) {
++        usleep(5000);
++        uint32_t f0 = frames; uint64_t t0 = frame_t;
++        if (!t0 || mach_absolute_time() - t0 < limit) continue;
++        rt_t.ns = main_t.ns = gl_t.ns = 0;
++        extern void rt_guest_threads_line(char *buf, int n);
++        rt_guest_threads_line(others, sizeof others);
++        while (frames == f0 && rt_t.ns < MAXS) { sample(&rt_t); sample(&main_t); sample(&gl_t); usleep(2000); }
++        while (frames == f0) usleep(5000);   // past 4 s: wait for the frame without sampling
++        double ms = (double)(frame_t - t0) * tick_ms;
++        if (reports++ < 5000) report(ms, f0);   // start-up and loading alone make ~200
++        fflush(stderr);
++    }
++    return NULL;
++}
++
++static pthread_t main_pt;   // the process's main thread, noted at load time (constructors run on it)
++static pthread_t gl_pt;     // the GL thread, if glq.c started one (before the first frame)
++void stall_note_gl_thread(pthread_t t) { gl_pt = t; }
++__attribute__((constructor)) static void note_main_thread(void) { main_pt = pthread_self(); }
++static void set_target(Target *t, pthread_t th) {
++    t->port = pthread_mach_thread_np(th);
++    t->stack_hi = (uintptr_t)pthread_get_stackaddr_np(th); t->stack_lo = t->stack_hi - pthread_get_stacksize_np(th);
++}
++
++// called by the render thread at every present (glq_present, or host_present without the GL thread)
++void stall_note_frame(void) {
++    if (__builtin_expect(stall_ms == 0, 1)) return;
++    if (stall_ms < 0) {
++        const char *e = getenv("RT32_STALL_MS"); stall_ms = e ? atoi(e) : 0;
++        if (stall_ms <= 0) { stall_ms = 0; return; }
++        rthread = pthread_self(); set_target(&rt_t, rthread);
++        if (main_pt && !pthread_equal(main_pt, rthread)) set_target(&main_t, main_pt);
++        if (gl_pt) set_target(&gl_t, gl_pt);
++        pthread_t t; pthread_create(&t, NULL, watchdog, NULL);
++        fprintf(stderr, "[stall] reporting render-thread stalls over %d ms (stacks of the render thread%s%s)\n", stall_ms,
++                main_t.port ? ", the main thread" : "", gl_t.port ? ", the GL thread" : "");
++    }
++    if (!pthread_equal(pthread_self(), rthread)) return;
++    frame_t = mach_absolute_time(); frames++;
++}
